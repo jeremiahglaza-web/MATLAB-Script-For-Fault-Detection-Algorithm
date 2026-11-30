@@ -1,0 +1,2608 @@
+%% fault_classifier.m
+% =========================================================================
+% Fault classifier for Keysight IntegraVision PA2203A trend-log CSVs
+% ("..._sequence_component.csv"), EE 5599 thesis test rig:
+% transformer -> VFD -> motor, faults applied on the phases.
+%
+% WHAT IT DOES FOR EVERY SELECTED CSV
+%   1. Reads the 50 ms summary windows (DC, AC rms, crest factor, form
+%      factor, power, power angle ...) and computes Irms = sqrt(Idc^2+Iac^2).
+%   2. Checks for normal operation against three healthy baselines:
+%      no-load transformer, motor + transformer, VFD + transformer.
+%   3. High-impedance-fault HIF screen: phase currents roughly equal and
+%      none above the 1.4 A rating.
+%   4. Symmetrical components I0, I1, I2 of the fault-current change:
+%      test minus the scaled healthy baseline, name the fault type:
+%      SLG, DLG, LL, SLI, DLI, 3PG and the bad phase(s); hidden-fault
+%      methods handle records whose phase information is masked.
+%   5. Harmonics / VFD detection: each phase current is rebuilt from the
+%      logged values, the CSV holds no raw samples, and split with a 60 Hz
+%      reference into DC + fundamental + harmonics.
+%   6. One-cycle shape analysis against a pure 60 Hz sine: peak, slope,
+%      form factor, phase timing and intersections and a metrics summary.
+%
+% STARTUP MENU (type the number, press Enter)
+%   1 VFD + transformer, 2 motor + transformer, 3 motor + VFD + transformer
+%   each compared with the no-load transformer, 4 no-load transformer
+%   only, 5 fault data. Up to 11 CSVs; with more than one only figures 1-7
+%   are drawn per file, you are told before the run continues.
+%
+% FIGURES (one file)
+%    1 currents vs time      5 stationarity          9 form factor (bad phase)
+%    2 60 Hz Fourier split   6 deviation map        10 three-phase cycle + tables
+%    3 HIF screen            7 comparison (THD)     11 metrics summary
+%    4 phasor diagram        8 one cycle per phase
+%
+% COMMAND WINDOW: per-file report, one-cycle timing report, metrics summary
+% (without the fault distance - that is in figure 11), detection table and
+% summary CSV. Phase-intersection times are shown in the figure 10 table.
+% =========================================================================
+clear; clc; close all;
+%% ============================ CONFIGURATION =============================
+% --- Data files: test CSVs are chosen at run time; these are the baselines
+CFG.dataFolder   = '';   % '' = no fixed path: last folder used, else this script's folder
+                        % (a folder path here still works if you want to force one)
+CFG.testFiles    = {};   % {} -> pick the file(s) in a dialog. Or full paths / names in dataFolder.
+CFG.refFile      = 'no_load_transformer_sequence_components.csv';  % transformer only (no load) - black on plots
+CFG.motorFile    = 'no vfd load test 5_sequence_component.csv';    % motor + transformer (linear)
+CFG.vfdFile      = 'no fault bal 5_sequence_component.csv';        % VFD + transformer (nonlinear)
+% --- System and rating
+CFG.phaseNames   = {'A','B','C'};      % I1 = A, I2 = B, I3 = C
+CFG.fSys         = 60;                 % Hz, supply / Fourier reference
+CFG.Irated       = 1.4;                % A rms, rated current (peak = sqrt(2)*1.4 = 1.980 A)
+% --- High-impedance-fault screen
+CFG.hifUnbalTol  = 0.20;   % (max-min)/mean of the three phase currents
+% --- Normal-operation match against each healthy baseline
+CFG.normTolY     = 0.15;   % per-phase |Y/Ybase - 1|, Y = I/V
+CFG.normTolPF    = 0.08;   % per-phase |PF - PFbase|
+CFG.normTolVCF   = 0.15;   % per-phase voltage crest-factor difference
+CFG.normTolFF    = 0.10;   % per-phase current form-factor difference
+% --- Harmonic / VFD detection and waveform rebuild
+CFG.pwmVfreq     = 300;    % Hz: V FREQ far above 60 Hz = PWM edges counted
+CFG.pwmVcf       = 1.55;   % voltage crest factor above sine (1.414)
+CFG.thdMargin    = 10;     % %: current THD above the no-load reference + margin
+CFG.thdAbsMin    = 15;     % %: and above this absolute floor
+CFG.vfdFFtol     = 0.15;   % current form factor within this of the VFD baseline
+CFG.harmOrders   = 3:2:13; % odd harmonics in the rebuilt waveform
+CFG.nCycPlot     = 3;      % cycles shown (3 cycles = one 50 ms window)
+CFG.nPerCyc      = 512;    % samples per cycle for the rebuilt waveform
+% --- Fault typing thresholds (symmetrical-component classifier)
+CFG.vcfGround    = 1.90;   % voltage crest factor that marks a bolted ground fault
+CFG.symUnbal     = 0.25;   % raw current unbalance under this ...
+CFG.symI2        = 0.15;   % ... and dI2/dI1 under this ...
+CFG.symI0        = 0.30;   % ... and dI0/dI1 under this -> "symmetrical change"
+CFG.fracInv      = 0.70;   % phase is involved if |dI_k| >= fracInv*max|dI|
+CFG.i1Dominant   = 2.0;    % dI1 >= this * max(dI0,dI2) with ground -> 3PG
+CFG.ocRatioLL    = 1.30;   % I/Ibase above this -> bolted LL (else DLI)
+CFG.ratioLow     = 0.80;   % symmetrical branch: I/Ibase below this -> SLG / impedance
+CFG.ratioHigh    = 1.40;   % symmetrical branch: I/Ibase above this -> 3-phase
+% --- Fault distance: line impedance (optional) and the fault lead used on the rig
+CFG.lineZ_ohm_per_km = NaN;   % e.g. 0.30 + 0.40i  (60 Hz)
+CFG.wire.desc        = 'Pomona B-60-2 banana patch cord, 18 AWG copper';
+CFG.wire.ohmPerFt    = 0.0064;   % ohm/ft, 18 AWG copper
+CFG.wire.lengthsUsed = '2, 3, 4';% ft, lengths used between runs
+CFG.wire.lengthFt    = 3.5;      % ft, chosen representative length
+% --- Hidden-fault methods (DC-leakage angle recovery, HIF signature votes)
+CFG.hf.nChunks    = 6;      % record split into chunks for votes and spread
+CFG.hf.leakMin    = 0.005;  % median |V DC / V AC| needed to use the DC leakage (0.5 %)
+CFG.hf.qMin       = 0.20;   % 2nd/1st singular value of the leakage matrix needed for angles
+CFG.hf.kclMin     = 0.99;   % cos(normal vector, |I|) needed: Ia+Ib+Ic = 0 check
+CFG.hf.v0Ground   = 0.01;   % true V0/V1 above this = ground involvement
+CFG.hf.asymSteady = 0.006;  % steady half-cycle asymmetry (|signed median|) -> line-line impedance
+CFG.hf.cvRandom   = 0.0072; % window-to-window CV of Iac above this -> random (ground-return) HIF
+CFG.hf.persist    = 0.40;   % lag-1 autocorrelation of the asymmetry above this -> steady
+% --- Odd-phase method for masked (balanced-looking) faults
+CFG.sp.dcLockFrac    = 0.30;   % rotating window: odd channel's DC leakage < this x max ...
+CFG.sp.dcOtherMin    = 0.60;   % ... while both other channels are above this x max
+CFG.sp.i2Min         = 0.03;   % locked window: KCL-triangle I2/I1 needed to name a phase
+CFG.sp.angTol        = 40;     % deg: I2/I1 angle within this of 0 / +120 / -120
+CFG.sp.singleFromPair = 'leading';  % 'leading' (AB->A) or 'lagging' (AB->B)
+% --- Recorded faults: file-name pattern -> fault type and bad phase(s)
+CFG.showRecorded = true;
+CFG.recorded = { ...
+   'no fault bal|no vfd load|no load|^vfd load', 'NONE', '-'; ...
+   'slg',                                        'SLG',  'A'; ...
+   'dlg',                                        'DLG',  'AB'; ...
+   'single impedance|single l imp',              'SLI',  'A'; ...
+   'twoline|two line|double l imp',              'DLI',  'AB'; ...
+   'bal fault gnd|^balanced',                    '3PG',  'ABC'; ...
+   '^ll |l to l',                                'LL',   ''};
+% --- Detection table: sequence-ratio alarm and ideal fault signatures
+CFG.seqAlarmMarginPct = 2;    % alarm = healthy-baseline ratio + this (percentage points)
+CFG.seqAlarmMinPct    = 2;    % ... but never below this (%)
+CFG.expectSig = struct('SLG',[100 100], 'SLI',[100 100], 'LL',[0 100], ...
+                      'DLG',[50 50],   'DLI',[50 50],   'PG3',[0 0], 'PH3',[0 0]);
+% --- Figures
+CFG.plotDLG          = true;    % figures 5-7
+CFG.plotPDF          = true;    % figures 8-11
+CFG.dlg.fitSeeds     = 24;      % multistart count of the DLG shape fit (8 = faster draft)
+CFG.dlg.vfdOutFreq   = 50;      % Hz, fundamental used for records with the VFD signature
+CFG.pdf.nPts         = 2000;    % samples per 60 Hz cycle
+CFG.pdf.devTol       = 0.05;    % deviation threshold, fraction of the sine peak
+CFG.pdf.useRecoveredAngles = true;  % Fig 10: use recovered inter-phase angles when valid
+CFG.pdf.ffTol        = 0.05;    % Fig 11: form-factor band, +/- fraction of the sine FF
+% --- Run mode
+CFG.runMode      = 0;          % 0 = ask with the startup menu; 1-5 = preset choice
+CFG.maxFiles     = 11;         % up to 11 CSV runs per execution
+% --- Output
+CFG.makePlots    = true;
+CFG.exportFigs   = false;      % save PNGs next to the results CSV
+CFG.outFolder    = fullfile(pwd,'fault_classifier_results');
+%% ===================== RUN MODE AND FILE SELECTION ======================
+CFG.dataFolder = resolveDataFolder(CFG.dataFolder);   % no computer-specific path in the code
+CFG.mode = askRunMode(CFG);
+testList = selectTestFiles(CFG);
+if isempty(testList), disp('No file selected.'); return; end
+% More than one file: warn that only figures 1-7 are drawn for each file.
+multiRun = numel(testList) > 1;
+if multiRun && CFG.makePlots
+   msgM = sprintf(['%d CSV files selected.\n\nWith more than one file, only figures 1 (currents) ' ...
+       'to 7 (comparison) are drawn for each file. The one-cycle figures (8-10) and the ' ...
+       'metrics-summary figure (11) are skipped; the metrics summary, the reports and the detection ' ...
+       'table are still printed in the command window for every file.\n\nContinue?'], numel(testList));
+   fprintf('\nNOTE: %s\n', strrep(msgM, sprintf('\n\n'), ' '));
+   if ~confirmContinue(msgM), disp('Cancelled by the user.'); return; end
+end
+%% ==================== REFERENCE AND HEALTHY BASELINES ===================
+% Option 4 uses the no-load record in place of the motor / VFD baselines.
+% Baselines are searched in the data folder, next to the first test file and
+% in the folder where a baseline was last picked; otherwise a dialog asks.
+CFG.dataFolder = unique([{CFG.dataFolder, fileparts(testList{1})}, ...
+   lastFolder('baselineFolder')], 'stable');
+refPath   = resolve_file(CFG.dataFolder, CFG.refFile,   'Select the NO-LOAD transformer reference CSV');
+if CFG.mode.noLoadOnly
+   motorPath = refPath;  vfdPath = refPath;
+else
+   motorPath = resolve_file(CFG.dataFolder, CFG.motorFile, 'Select the MOTOR + TRANSFORMER baseline CSV (no VFD)');
+   vfdPath   = resolve_file(CFG.dataFolder, CFG.vfdFile,   'Select the VFD + TRANSFORMER baseline CSV');
+end
+if ~exist(CFG.outFolder,'dir'), mkdir(CFG.outFolder); end
+% Analyse the reference and baselines once; they are reused for every file.
+fprintf('Loading reference and baselines ...\n');
+REF = analyzeFile(refPath,   'No-load transformer (ref)', CFG);
+if CFG.mode.noLoadOnly
+   BM = REF;  BM.label = 'No-load transformer (stand-in baseline)';
+   BV = BM;
+else
+   BM  = analyzeFile(motorPath, 'Motor + transformer',       CFG);
+   BV  = analyzeFile(vfdPath,   'VFD + transformer',         CFG);
+end
+BASES = {REF, BM, BV};
+% DLG-style analysis of the no-load record (grey reference on figures 5-7).
+if CFG.makePlots && CFG.plotDLG
+   CFGd = dlgConfig(CFG);
+   fprintf('Analysing the no-load reference for figures 5-7 ...\n');
+   BD = analyseTrendFile(refPath, CFGd);
+   BD.setLabel = CFGd.baseLabel;
+end
+%% ========================= ANALYZE EVERY FILE ==========================
+results = struct([]);
+% Evaluate every selected CSV: analyse, classify, report, then draw its figures.
+for f = 1:numel(testList)
+   fprintf('\n=== [%d/%d] %s ===\n', f, numel(testList), testList{f});
+   % Read, detect harmonics, classify, explain and report.
+   T   = analyzeFile(testList{f}, '', CFG);
+   H   = harmonicDetect(T, REF, BV, CFG);
+   DX  = classifyFault(T, BASES, BM, BV, H, CFG);
+   DX  = explainDetection(T, DX, CFG);
+   printReport(T, H, DX, CFG);
+   R = packResult(T, H, DX, CFG);
+   if isempty(results), results = R; else, results(end+1) = R; end
+   % Figures: 1-4 (classifier), 5-7 (DLG-style), 8-11 (one cycle + summary).
+   if CFG.makePlots
+       figs = makePlots(T, REF, DX, H, CFG, f);
+       [ttlF, badF] = figHeader(T, DX);
+       if CFG.plotDLG
+           figsD = makeDLGFigures(T, H, BD, BM, BV, CFG, CFGd);
+           figs = [figs(:); figsD(:)];
+       end
+       if multiRun                            % no figure, but print the metrics summary
+           badM = badPhaseIdx(DX, CFG);
+           % One-cycle metrics of each phase (needed for the console metrics summary).
+           for kk = 1:3, MsM(kk) = pdfMetrics(T, BM, REF, kk, CFG); end
+           Lm = metricsSummary(T, REF, BM, DX, H, MsM, badM, CFG, []);
+           printSummaryConsole(T, Lm);
+       end
+       if CFG.plotPDF && ~multiRun            % one-cycle figures only for a single file
+           figsP = makePDFFigures(T, REF, BM, DX, CFG, ttlF, badF, H);
+           figs  = [figs(:); figsP(:)];       % figsP is a row: (:) makes both columns
+       end
+       figs = figs(isgraphics(figs));
+       [~, o] = sort(arrayfun(@(h) double(h.Number), figs));  figs = figs(o);   % creation order
+       % Name the windows Fig 1..N in creation order.
+       for g = 1:numel(figs)
+           nmF = regexprep(figs(g).Name, '^Fig\s+\d+(\s*\(\d+/\d+\))?\s*', '');
+           set(figs(g), 'Name', sprintf('Fig %d  %s', g, nmF), 'NumberTitle', 'off');
+       end
+       if CFG.exportFigs
+           % Save each figure as a PNG when CFG.exportFigs is on.
+           for g = 1:numel(figs)
+               tk = regexp(figs(g).Name, '^Fig (\d+)', 'tokens', 'once');
+               if isempty(tk), nm = sprintf('x%02d', g); else, nm = sprintf('%02d', str2double(tk{1})); end
+               exportgraphics(figs(g), fullfile(CFG.outFolder, ...
+                   sprintf('%s_fig%s.png', safeName(T.label), nm)), 'Resolution', 150);
+           end
+       end
+   end
+end
+%% ===================== DETECTION TABLE AND SUMMARY CSV ===================
+S = struct2table(results);
+printDetectionTable(S);
+disp(' '); disp('================ SUMMARY ================');
+disp(S(:, {'File','Harmonics','VFDsignature','HIF','FaultType','FaultedPhases','Confidence', ...
+          'RecordedType','RecordedPhases','TypeMatch','PhaseMatch'}));
+outCsv = fullfile(CFG.outFolder, 'fault_classification_summary.csv');
+writetable(S, outCsv);
+fprintf('Summary written to %s\n', outCsv);
+%% ========================================================================
+%%                           LOCAL FUNCTIONS
+%% ========================================================================
+function ok = confirmContinue(msg)
+% Continue/Cancel prompt (dialog in the desktop, typed Y/n otherwise).
+% Used to warn that only figures 1-7 are drawn when several files are selected.
+if usejava('desktop')
+   a = questdlg(msg, 'More than one file selected', 'Continue', 'Cancel', 'Continue');
+   ok = strcmp(a, 'Continue');
+else
+   t = input('Continue? [Y/n]: ', 's');
+   ok = isempty(strtrim(t)) || any(lower(t(1)) == 'y');
+end
+end
+function list = selectTestFiles(CFG)
+% Returns the list of CSV runs to evaluate (at most CFG.maxFiles = 11).
+% Uses CFG.testFiles if given, otherwise file dialogs filtered for the chosen mode.
+list = {};
+if ~isempty(CFG.testFiles)
+   % Use the files listed in CFG.testFiles, resolving bare names in the data folder.
+   for k = 1:numel(CFG.testFiles)
+       f = CFG.testFiles{k};
+       if ~isfile(f), f = resolve_file(CFG.dataFolder, f, ['Select ' f]); end
+       list{end+1} = f;
+   end
+   if numel(list) > CFG.maxFiles
+       warning('Only %d runs can share the plots: keeping the first %d.', CFG.maxFiles, CFG.maxFiles);
+       list = list(1:CFG.maxFiles);
+   end
+   return
+end
+startDir = CFG.dataFolder; if ~isfolder(startDir), startDir = pwd; end
+spec = {CFG.mode.filter, CFG.mode.filterDesc; '*.csv', 'All CSV files (*.csv)'};
+% Keep asking for files (other folders allowed) until the user evaluates or 11 are chosen.
+while true
+   [fn, fp] = uigetfile(spec, sprintf('Mode %d - select up to %d CSV runs  (%d selected so far)', ...
+       CFG.mode.id, CFG.maxFiles, numel(list)), [startDir filesep], 'MultiSelect', 'on');
+   if isequal(fn,0)
+       if isempty(list), return; else, break; end
+   end
+   if ischar(fn), fn = {fn}; end
+   newF = fullfile(fp, fn);
+   list = unique([list(:); newF(:)], 'stable').';
+   if numel(list) > CFG.maxFiles
+       warning('Only %d runs can share the plots: keeping the first %d, dropping %d.', ...
+           CFG.maxFiles, CFG.maxFiles, numel(list) - CFG.maxFiles);
+       list = list(1:CFG.maxFiles);
+   end
+   startDir = fp;
+   setpref('faultClassifier', 'dataFolder', fp);   % next run opens here
+   fprintf('Selected %d of max %d file(s):\n', numel(list), CFG.maxFiles); fprintf('   %s\n', list{:});
+   if numel(list) >= CFG.maxFiles, break; end
+   btn = questdlg(sprintf('%d of %d runs selected. Add more CSV files?', numel(list), CFG.maxFiles), ...
+       'Test files', 'Add more', 'Evaluate now', 'Evaluate now');
+   if ~strcmp(btn, 'Add more'), break; end
+end
+end
+function p = resolve_file(folders, name, prompt)
+% Finds a data file by name (spaces or underscores) anywhere under the given
+% folder(s); asks for it with a dialog if it cannot be found and remembers
+% where it was picked, so the next run finds it without asking.
+p = '';
+if isfile(name), p = name; return; end
+if ischar(folders) || isstring(folders), folders = cellstr(folders); end
+cands = unique({name, strrep(name,'_',' '), strrep(name,' ','_')});
+% Search each folder (and its subfolders) for each spelling of the name.
+for f = 1:numel(folders)
+   if isempty(folders{f}) || ~isfolder(folders{f}), continue; end
+   for c = 1:numel(cands)
+       d = dir(fullfile(folders{f}, '**', cands{c}));
+       if ~isempty(d), p = fullfile(d(1).folder, d(1).name); return; end
+   end
+end
+startDir = pwd;
+if ~isempty(folders) && isfolder(folders{1}), startDir = folders{1}; end
+[fn, fp] = uigetfile(fullfile(startDir, '*.csv'), prompt);
+if isequal(fn,0), error('File not found: %s', name); end
+p = fullfile(fp, fn);
+setpref('faultClassifier', 'baselineFolder', fp);
+end
+function folder = resolveDataFolder(folder)
+% Chooses the starting data folder without a hard-coded path:
+% CFG.dataFolder if set and present -> last folder used (saved with setpref)
+% -> the folder this script is in -> the current folder.
+if ~isempty(folder) && isfolder(folder), return; end
+folder = lastFolder('dataFolder');
+if ~isempty(folder), folder = folder{1}; return; end
+folder = fileparts(mfilename('fullpath'));
+if isempty(folder) || ~isfolder(folder), folder = pwd; end
+end
+function c = lastFolder(key)
+% Folder remembered under faultClassifier/<key> (setpref survives MATLAB
+% restarts); {} if none was saved yet or it no longer exists.
+c = {};
+if ispref('faultClassifier', key)
+   f = getpref('faultClassifier', key);
+   if ischar(f) && isfolder(f), c = {f}; end
+end
+end
+function T = analyzeFile(path, label, CFG)
+% Reads one PA2203A trend log and builds the record struct T used everywhere:
+% per-window columns, Irms = sqrt(Idc^2+Iac^2), phasors, sequence components,
+% median summary values (T.m), hidden-fault indicators and the rebuilt
+% 60 Hz waveform of each phase (T.W) for the Fourier split.
+txt   = fileread(path);
+L     = regexp(txt, '\r?\n', 'split');
+hIdx  = find(startsWith(strtrim(L), 'Status,Timestamp'), 1);
+if isempty(hIdx)
+   error('%s: header row "Status,Timestamp..." not found - not a PA2203A trend-log CSV.', path);
+end
+hdr  = strtrim(strsplit(L{hIdx}, ','));
+nv   = numel(hdr);
+opts = delimitedTextImportOptions('NumVariables', nv, 'Delimiter', ',', ...
+      'DataLines', [hIdx+1 Inf]);
+opts.VariableTypes    = repmat({'double'}, 1, nv);
+opts.ExtraColumnsRule = 'ignore';
+opts.EmptyLineRule    = 'skip';
+M    = readmatrix(path, opts);                % columns line up with hdr
+ok  = ~isnan(M(:, 2));                       % rows with a timestamp
+M   = M(ok, :);
+col = @(name) getCol(M, hdr, name);
+[~, base, ext] = fileparts(path);
+if isempty(label), label = [base ext]; end
+T.label = label; T.path = path;
+T.t     = col('Timestamp (s)');
+n = numel(T.t);
+th = deg2rad([0 -120 120]);
+% Read every logged column of phases A, B, C (CH1-CH3).
+for k = 1:3
+   s = num2str(k);
+   T.Vac(:,k)  = col(['V' s ' AC (VRMS)']);
+   T.Vdc(:,k)  = col(['V' s ' DC (V)']);
+   T.Vf(:,k)   = col(['V' s ' FREQ (Hz)']);
+   T.VCF(:,k)  = col(['V' s ' CREST']);
+   T.Iac(:,k)  = col(['I' s ' AC (ARMS)']);
+   T.Idc(:,k)  = col(['I' s ' DC (A)']);
+   T.Iacdc(:,k)= col(['I' s ' AC+DC (ARMS)']);
+   T.Irect(:,k)= col(['I' s ' RECT MEAN (A)']);
+   T.Imax(:,k) = col(['I' s ' MAX (A)']);
+   T.Imin(:,k) = col(['I' s ' MIN (A)']);
+   T.ICF(:,k)  = col(['I' s ' CREST']);
+   T.P(:,k)    = col(['P' s ' AC (W)']);
+   T.S(:,k)    = col(['P' s ' AC (VA)']);
+   T.Q(:,k)    = col(['P' s ' AC (VAR)']);
+   T.PF(:,k)   = col(['P' s ' AC POWER FACTOR']);
+   T.PA(:,k)   = col(['P' s ' AC POWER ANGLE (DEG)']);
+   T.Pdc(:,k)  = col(['P' s ' DC (W)']);
+end
+T.Irms = sqrt(T.Idc.^2 + T.Iac.^2);          % equivalent-heating RMS
+T.IFF  = T.Iacdc ./ T.Irect;                 % current form factor
+T.eff  = col('EFFICIENCY(P2/P1) (Percent)'); % analyzer channel ratio P2/P1
+T.Iph = T.Iac .* exp(1i*(repmat(th,n,1) - deg2rad(T.PA)));
+T.Vph = T.Vac .* exp(1i*repmat(th,n,1));
+T.seq = seqComp(T.Iph);                      % n x 3: [I0 I1 I2]
+T.unbal = (max(T.Iac,[],2) - min(T.Iac,[],2)) ./ mean(T.Iac,2);
+T.asym  = (T.Imax + T.Imin) ./ (T.Imax - T.Imin);   % half-cycle asymmetry per window
+T.dcVn  = T.Vdc ./ T.Vac;                            % normalised DC (leakage) per window
+T.dcIn  = T.Idc ./ T.Iac;
+md = @(x) median(x, 1, 'omitnan');
+T.m.Vac = md(T.Vac); T.m.Vdc = md(T.Vdc); T.m.Vf = md(T.Vf); T.m.VCF = md(T.VCF);
+T.m.Iac = md(T.Iac); T.m.Idc = md(T.Idc); T.m.absIdc = md(abs(T.Idc));
+T.m.Irms = md(T.Irms); T.m.ICF = md(T.ICF); T.m.IFF = md(T.IFF);
+T.m.P = md(T.P); T.m.S = md(T.S); T.m.Q = md(T.Q); T.m.PF = md(T.PF); T.m.PA = md(T.PA);
+T.m.eff = md(T.eff);
+T.m.Iph = mean(T.Iph, 1, 'omitnan');
+T.m.Vph = T.m.Vac .* exp(1i*th);
+T.m.seq = seqComp(T.m.Iph);
+T.m.unbal = md(T.unbal);
+T.m.asymSigned = md(T.asym);
+T.m.asymAbs    = md(abs(T.asym));
+T.m.asymLag1   = [lag1corr(T.asym(:,1)) lag1corr(T.asym(:,2)) lag1corr(T.asym(:,3))];
+T.m.cv         = std(T.Iac, 0, 1, 'omitnan') ./ mean(T.Iac, 1, 'omitnan');
+T.m.paJit      = std(T.PA, 0, 1, 'omitnan');
+T.m.Yrel       = (T.m.Iac ./ T.m.Vac) / mean(T.m.Iac ./ T.m.Vac) - 1;
+T.m.Ptot = sum(T.m.P); T.m.Qtot = sum(T.m.Q); T.m.Stot = sum(T.m.S);
+T.m.PFtot = T.m.Ptot / T.m.Stot;
+% Rebuild each phase's 60 Hz waveform for the Fourier split.
+for k = 1:3
+   T.W(k) = rebuildWaveform(T.m.Iac(k), T.m.Idc(k), T.m.ICF(k), T.m.IFF(k), ...
+                            th(k) - deg2rad(T.m.PA(k)), CFG);
+end
+T.m.THD = [T.W.THD];
+T.m.I60 = [T.W.I60];
+T.HF = recoverAngles(T, CFG);
+fprintf('  %s: %d windows, %.1f s\n', label, n, T.t(end) - T.t(1));
+end
+function v = getCol(M, hdr, name)
+% Returns one CSV column by its header name (NaN column if it is missing).
+idx = find(strcmpi(hdr, name), 1);
+if isempty(idx) || idx > size(M,2), v = nan(size(M,1),1); else, v = M(:, idx); end
+end
+function S = seqComp(Iabc)
+% Fortescue transform: phase phasors [Ia Ib Ic] -> [I0 I1 I2].
+a = exp(1i*2*pi/3);
+A = [1 1 1; 1 a a^2; 1 a^2 a] / 3;
+S = (A * Iabc.').';          % rows: [I0 I1 I2]
+end
+function W = rebuildWaveform(Iac, Idc, CF, FF, phi, CFG)
+% Rebuilds a representative 3-cycle current waveform from the logged DC, AC rms,
+% crest factor, form factor and power angle, then splits it with a 60 Hz
+% reference into DC, fundamental and harmonics (THD, I60, spectrum).
+h   = CFG.harmOrders(:);
+N   = CFG.nPerCyc;
+thg = linspace(0, 2*pi, N+1); thg(end) = [];
+dcr = Idc / max(Iac, eps);
+Cg = cos(thg(:) * h.');  c1 = cos(thg(:));      % precomputed basis
+[c, ok, mis] = fitShape(CF, FF, dcr, Cg, c1);
+fs  = CFG.fSys * N;
+t   = (0:CFG.nCycPlot*N-1).' / fs;
+wt  = 2*pi*CFG.fSys*t + phi;
+shp = cos(wt) + cos(wt * h.') * c;                  % unit-fundamental shape
+g   = c1 + Cg * c;
+scl = Iac / sqrt(mean(g.^2));                       % so AC rms = Iac
+i   = Idc + scl * shp;
+ref_s = sin(2*pi*CFG.fSys*t);
+ref_c = cos(2*pi*CFG.fSys*t);
+dc    = mean(i);
+a1    = 2*mean((i - dc) .* ref_c);
+b1    = 2*mean((i - dc) .* ref_s);
+fund  = a1*ref_c + b1*ref_s;
+harm  = i - dc - fund;
+L  = numel(i);
+X  = fft(i) / L;
+nb = (0:max(h)) * CFG.nCycPlot + 1;
+mag = abs(X(nb)); mag(2:end) = 2*mag(2:end);
+rmsH = mag; rmsH(2:end) = mag(2:end)/sqrt(2);       % DC, then rms per order
+W.t = t; W.i = i; W.dc = dc*ones(size(t)); W.fund = fund; W.harm = harm;
+W.ref = ref_s; W.order = 0:max(h); W.rmsH = rmsH;
+W.I60  = sqrt(a1^2 + b1^2) / sqrt(2);
+W.Ih   = sqrt(max(Iac^2 - W.I60^2, 0));
+W.THD  = 100 * W.Ih / max(W.I60, eps);
+W.fitOK = ok; W.fitMis = mis; W.c = c; W.phi = phi;
+end
+function [cBest, ok, misBest] = fitShape(CF, FF, dcr, Cg, c1)
+% Finds the least-distorted set of odd-harmonic amplitudes whose waveform has
+% the measured crest factor CF and form factor FF (minimum-THD solution).
+nh = size(Cg, 2);
+cBest = zeros(nh,1); ok = false; misBest = inf;
+if any(isnan([CF FF dcr])), return; end
+target = [CF FF];
+starts = {zeros(nh,1), 0.5*ones(nh,1), linspace(0.8,0.1,nh).', ...
+         [-0.2; 0.05; -0.02; zeros(nh-3,1)], [-0.3; -0.1; 0.1; 0.05; zeros(nh-4,1)]};
+opts = optimset('TolX',1e-9,'TolFun',1e-14,'MaxIter',2e4,'MaxFunEvals',2e4,'Display','off');
+bestThd = inf;
+% Decreasing regularisation: stop at the first weight that gives a feasible fit.
+for lam = [1e-3 1e-5 1e-7]
+   % Several starting points, keep the feasible solution with the lowest THD.
+   for s = 1:numel(starts)
+       x0 = starts{s}(1:nh);
+       fun = @(c) 1e3*sum((cfff(c, Cg, c1, dcr) - target).^2) + lam*sum(c.^2);
+       c = fminsearch(fun, x0, opts);
+       mis = sum((cfff(c, Cg, c1, dcr) - target).^2);
+       thd = sqrt(sum(c.^2));
+       if mis < 1e-6 && thd < bestThd
+           bestThd = thd; cBest = c; misBest = mis; ok = true;
+       elseif ~ok && mis < misBest
+           cBest = c; misBest = mis;
+       end
+   end
+   if ok, break; end
+end
+end
+function v = cfff(c, Cg, c1, dcr)
+% Crest factor and form factor of a candidate waveform shape (fit objective).
+g = c1 + Cg * c;
+g = g / sqrt(mean(g.^2)) + dcr;          % AC rms 1, plus DC
+r = sqrt(mean(g.^2));
+v = [max(abs(g))/r, r/mean(abs(g))];
+end
+function H = harmonicDetect(T, REF, BV, CFG)
+% Decides whether harmonics / a VFD are present: PWM-like voltage (kHz V FREQ or
+% high voltage crest) or current THD above the no-load reference.
+H.vPWM = median(T.m.Vf) > CFG.pwmVfreq || max(T.m.VCF) > CFG.pwmVcf;
+H.THDmax = max(T.m.THD);
+H.THDref = max(REF.m.THD);
+H.thdLimit = max(CFG.thdAbsMin, H.THDref + CFG.thdMargin);
+H.iHarm = H.THDmax > H.thdLimit;
+H.present = H.vPWM || H.iHarm;
+H.vfdSig = H.vPWM && all(abs(T.m.IFF - BV.m.IFF) < CFG.vfdFFtol);
+if H.vfdSig
+   H.loadType = 'VFD nonlinear (matches VFD+transformer baseline)';
+elseif H.present
+   H.loadType = 'Nonlinear - harmonics present, NOT the VFD-baseline signature';
+else
+   H.loadType = 'Linear (no significant harmonics)';
+end
+H.evidence = sprintf(['V FREQ median %.0f Hz (sine: %g), V CF max %.2f (sine 1.41), ' ...
+   'I CF %.2f/%.2f/%.2f, I FF %.2f/%.2f/%.2f (sine 1.11), THD_I %.0f/%.0f/%.0f %% (ref max %.0f %%)'], ...
+   median(T.m.Vf), CFG.fSys, max(T.m.VCF), T.m.ICF, T.m.IFF, T.m.THD, H.THDref);
+end
+function DX = classifyFault(T, BASES, BM, BV, H, CFG)
+% Core classifier. Compares the record with the healthy baselines (normal?),
+% forms the fault-current change dI = I_test - Y_base*V_test, and uses its
+% symmetrical components, ground evidence and magnitude to name the fault type
+% (SLG/DLG/LL/SLI/DLI/3PG), the faulted phase(s) and the fault-loop impedance.
+P = CFG.phaseNames;
+DX.normalMatch = ''; nb = 0;
+% Check the record against each healthy baseline (no-load, motor, VFD).
+for b = 1:numel(BASES)
+   if isNormal(T, BASES{b}, CFG), DX.normalMatch = BASES{b}.label; nb = b; break; end
+end
+if H.vfdSig, B = BV; else, B = BM; end
+DX.baseline = B.label;
+if nb > 0, DX.Bseq = BASES{nb}.m.seq; DX.BseqLabel = BASES{nb}.label;
+else,      DX.Bseq = B.m.seq;         DX.BseqLabel = B.label; end
+Yb   = B.m.Iph ./ B.m.Vph;                      % per-phase load admittance
+Iexp = Yb .* T.m.Vph;                           % expected healthy current at test voltage
+dI   = T.m.Iph - Iexp;                          % fault-current change (phasor)
+dS   = seqComp(dI);
+DX.Iexp = Iexp; DX.dI = dI; DX.dSeq = dS;
+DX.ratio = max(T.m.Iac ./ abs(Iexp));           % overcurrent vs scaled baseline
+DX.unbal = (max(T.m.Iac) - min(T.m.Iac)) / mean(T.m.Iac);
+DX.I0I1 = abs(dS(1))/abs(dS(2));  DX.I2I1 = abs(dS(3))/abs(dS(2));
+DX.ang20 = rad2deg(angle(dS(3)/dS(1)));
+DX.ang21 = rad2deg(angle(dS(3)/dS(2)));
+DX.groundVCF = max(T.m.VCF) >= CFG.vcfGround;
+DX.groundV0  = T.HF.okV && T.HF.V0V1 >= CFG.hf.v0Ground;     % true zero-sequence voltage
+DX.ground    = DX.groundVCF || DX.groundV0;
+DX.hfPath    = 'not needed (unbalanced fault current gives the phases directly)';
+DX.phasePath = 'phases from the per-phase fault-current change |dI|';
+DX.SP        = struct('k', 0, 'evidence', '');
+DX.rec       = recordedLabel(T.label, CFG);
+DX.HIF = isempty(DX.normalMatch) && DX.unbal <= CFG.hifUnbalTol && max(T.m.Irms) <= CFG.Irated;
+DX.sym = DX.unbal <= CFG.symUnbal && DX.I2I1 < CFG.symI2 && DX.I0I1 < CFG.symI0;
+m = abs(dI);
+inv = find(m >= CFG.fracInv * max(m));
+DX.notes = {};
+if ~isempty(DX.normalMatch)
+   DX.type = 'NONE'; DX.typeLong = ['No fault - matches ' DX.normalMatch];
+   DX.phases = '-'; DX.conf = 'high'; DX.inv = [];
+   DX.Zf = NaN; DX.dist_km = NaN;
+   DX = matchRecorded(DX);
+   return
+end
+DX.conf = 'medium';
+if DX.sym
+   DX.phases = 'indeterminate';
+   SP = specialPhase(T, CFG);  DX.SP = SP;
+   if DX.ground
+       if DX.ratio < CFG.ratioLow
+           DX.type = 'SLG';
+           DX.notes{end+1} = 'Ground evidence with no overcurrent: SLG on an ungrounded/delta path shifts the neutral without raising line current.';
+       else
+           DX.type = 'DLG';
+       end
+       DX.hfPath = sprintf('type: ground evidence (V crest %s, true V0 %s) and I/Ibase %.2f', ...
+           yn(DX.groundVCF), yn(DX.groundV0), DX.ratio);
+   else
+       if DX.ratio < CFG.ratioLow
+           v = [max(abs(T.m.asymSigned)) >= CFG.hf.asymSteady, ...   % steady half-cycle offset
+                mean(T.m.cv) < CFG.hf.cvRandom, ...                   % calm, not random
+                max(T.m.asymLag1) >= CFG.hf.persist];                 % offset persists window to window
+           DX.hfVotes = v;
+           if sum(v) >= 2, DX.type = 'DLI'; else, DX.type = 'SLI'; end
+           DX.hfPath = sprintf(['type: HIF signature votes for LINE-LINE impedance %d/3 (steady asymmetry %.2f %%, ' ...
+               'CV %.2f %%, persistence %.2f); >= 2 -> DLI, else SLI'], ...
+               sum(v), 100*max(abs(T.m.asymSigned)), 100*mean(T.m.cv), max(T.m.asymLag1));
+           if sum(v) == 0 || sum(v) == 3, DX.conf = 'medium'; else, DX.conf = 'low'; end
+       elseif DX.ratio < CFG.ratioHigh
+           DX.type = 'LL';
+           DX.hfPath = sprintf('type: no ground evidence, I/Ibase %.2f (between %.2f and %.2f)', DX.ratio, CFG.ratioLow, CFG.ratioHigh);
+       else
+           DX.type = '3PG';
+           DX.hfPath = sprintf('type: balanced overcurrent, I/Ibase %.2f > %.2f', DX.ratio, CFG.ratioHigh);
+           DX.notes{end+1} = 'A balanced three-phase fault carries no zero-sequence current, so ground involvement cannot be seen: reported as three-phase balanced (to ground).';
+       end
+   end
+   switch DX.type
+       case '3PG'
+           DX.phases = 'ABC';
+       case {'SLG','SLI'}
+           if SP.k > 0, DX.phases = P{SP.single}; end
+       otherwise   % DLG, DLI, LL
+           if SP.k > 0, DX.phases = strjoin(P(SP.pair), ''); end
+   end
+   if SP.k == 0 && ~strcmp(DX.type, '3PG')
+       if DX.ground && T.HF.okV && T.HF.okI
+           nPh = 1 + strcmp(DX.type, 'DLG');
+           [sel, agree, DX.hfScore] = rankVote(T.HF, nPh);
+           DX.phases = strjoin(P(sel), '');
+           DX.conf   = 'low';
+           SP.evidence = sprintf(['%s Fallback: recovered-angle vote (voltage sag + current deviation, %d chunks), ' ...
+               'score A/B/C = %g/%g/%g, %.0f %% of chunks agree.'], SP.evidence, CFG.hf.nChunks, DX.hfScore, 100*agree);
+       else
+           DX.conf = 'low';
+       end
+   elseif SP.k > 0 && ~strcmp(DX.conf, 'low')
+       DX.conf = 'medium';
+   end
+   DX.phasePath = SP.evidence;
+   DX.inv = 1:3;
+   Vs = seqComp(T.m.Vph);
+   DX.Zf = Vs(2) / dS(2);                      % positive-sequence V1 / dI1
+else
+   if DX.ground && abs(dS(2)) >= CFG.i1Dominant * max(abs(dS([1 3])))
+       DX.type = '3PG'; inv = 1:3;
+   elseif numel(inv) == 1
+       if DX.ground, DX.type = 'SLG'; else, DX.type = 'SLI'; end
+   elseif numel(inv) == 2
+       if DX.ground
+           DX.type = 'DLG';
+       elseif DX.ratio >= CFG.ocRatioLL
+           DX.type = 'LL';
+       else
+           DX.type = 'DLI';
+       end
+   else
+       if DX.ground, DX.type = '3PG'; else, DX.type = '3PH'; end
+   end
+   DX.inv = inv;
+   DX.phases = strjoin(P(inv), '');
+   if numel(inv) == 1
+       [~, kk] = min(abs(wrapTo180local(DX.ang20 - [0 -120 120])));
+       if kk ~= inv
+           DX.notes{end+1} = sprintf('I2/I0 angle (%.0f deg) points to phase %s; |dI| points to %s.', DX.ang20, P{kk}, P{inv});
+           DX.conf = 'low';
+       else
+           DX.conf = 'high';
+       end
+   end
+   switch numel(inv)
+       case 1
+           DX.Zf = T.m.Vph(inv) / dI(inv);
+       case 2
+           j = inv(1); k = inv(2);
+           DX.Zf = (T.m.Vph(j) - T.m.Vph(k)) / ((dI(j) - dI(k))/2);
+       otherwise
+           Vs = seqComp(T.m.Vph);
+           DX.Zf = Vs(2) / dS(2);
+   end
+end
+names = struct('SLG','Single line-to-ground','DLG','Double line-to-ground', ...
+   'LL','Line-to-line','SLI','Single line-to-impedance (high impedance)', ...
+   'DLI','Double line-to-impedance (high impedance)','PH3','Three-phase balanced', ...
+   'PG3','Three-phase balanced to ground');
+key = DX.type; if strcmp(key,'3PH'), key = 'PH3'; elseif strcmp(key,'3PG'), key = 'PG3'; end
+DX.typeLong = names.(key);
+if isnan(CFG.lineZ_ohm_per_km)
+   DX.dist_km = NaN;
+else
+   DX.dist_km = abs(imag(DX.Zf)) / imag(CFG.lineZ_ohm_per_km);
+end
+DX = matchRecorded(DX);
+end
+function SP = specialPhase(T, CFG)
+% Odd-phase method for balanced-looking (masked) faults: finds the one healthy
+% phase from the DC-leakage pattern or the KCL current triangle; the faulted
+% phases are the other two.
+P = CFG.phaseNames;
+SP.k = 0; SP.pair = []; SP.single = 0; SP.method = 'none'; SP.evidence = '';
+SP.I2I1 = NaN; SP.ang21 = NaN; SP.dcRatio = nan(1,3); SP.Ikcl = nan(1,3);
+HF = T.HF;
+rotating = HF.leak >= CFG.hf.leakMin && HF.qV >= 0.08;
+if rotating
+   dl = median(abs(T.dcVn), 1, 'omitnan');
+   r  = dl / max(dl);  SP.dcRatio = r;
+   [rmin, k] = min(r);  others = r(setdiff(1:3, k));
+   if rmin < CFG.sp.dcLockFrac && all(others > CFG.sp.dcOtherMin)
+       SP.k = k;  SP.method = 'DC leakage (rotating window)';
+       SP.evidence = sprintf(['Rotating window phase. Normalised V DC leakage A/B/C = %.2f/%.2f/%.2f of max: ' ...
+           'it vanishes on phase %s only, so %s is the odd (healthy) phase.'], r, P{k}, P{k});
+   else
+       SP.evidence = sprintf('Rotating window phase. DC leakage A/B/C = %.2f/%.2f/%.2f of max: no single odd phase.', r);
+   end
+else
+   Im = T.m.Iac;
+   if max(Im) < sum(Im) - max(Im)
+       a = Im(1); b = Im(2); c = Im(3);
+       t2 = pi - acos((a^2 + b^2 - c^2) / (2*a*b));
+       t3 = pi - acos((a^2 + c^2 - b^2) / (2*a*c));
+       Ik = Im .* exp(1i*[0, -t2, t3]);  SP.Ikcl = Ik;
+       sq = seqComp(Ik);
+       SP.I2I1 = abs(sq(3)) / abs(sq(2));
+       SP.ang21 = rad2deg(angle(sq(3) / sq(2)));
+       if SP.I2I1 >= CFG.sp.i2Min
+           [dmin, k] = min(abs(wrapTo180local(SP.ang21 - [0 120 -120])));
+           if dmin <= CFG.sp.angTol
+               SP.k = k;  SP.method = 'KCL triangle (locked window)';
+               SP.evidence = sprintf(['Locked window phase. KCL (Ia+Ib+Ic = 0, 3-wire) turns the current magnitudes ' ...
+                   '%.3f/%.3f/%.3f A into true phasors: I2/I1 = %.1f %% at %.0f deg -> phase %s is the odd ' ...
+                   '(healthy) phase (0 = A, +120 = B, -120 = C).'], Im, 100*SP.I2I1, SP.ang21, P{k});
+           end
+       end
+       if SP.k == 0
+           SP.evidence = sprintf(['Locked window phase. KCL-triangle I2/I1 = %.1f %% at %.0f deg: too small or ' ...
+               'ambiguous to name a phase - the record holds no phase information.'], 100*SP.I2I1, SP.ang21);
+       end
+   else
+       SP.evidence = 'Current magnitudes do not close a triangle (zero-sequence path present): KCL method not applicable.';
+   end
+end
+if SP.k > 0
+   nx = mod(SP.k, 3) + 1;  nx2 = mod(SP.k + 1, 3) + 1;     % the other two, cyclic order
+   SP.pair = sort([nx nx2]);
+   if strcmpi(CFG.sp.singleFromPair, 'lagging'), SP.single = nx2; else, SP.single = nx; end
+   SP.evidence = sprintf('%s Faulted pair %s%s; single-line fault -> phase %s (%s phase of the pair, delta-wye).', ...
+       SP.evidence, P{SP.pair(1)}, P{SP.pair(2)}, P{SP.single}, CFG.sp.singleFromPair);
+end
+end
+function rec = recordedLabel(label, CFG)
+% Looks up the recorded fault type and bad phase(s) from the file name.
+rec.type = ''; rec.phases = ''; rec.found = false;
+if ~CFG.showRecorded, return; end
+nm = lower(strrep(label, '_', ' '));
+% First file-name pattern in CFG.recorded that matches gives the recorded label.
+for r = 1:size(CFG.recorded, 1)
+   if ~isempty(regexp(nm, CFG.recorded{r,1}, 'once'))
+       rec.type = CFG.recorded{r,2}; rec.phases = CFG.recorded{r,3}; rec.found = true;
+       return
+   end
+end
+end
+function DX = matchRecorded(DX)
+% Compares the detected type/phase with the recorded ones (match / MISMATCH).
+r = DX.rec;
+if ~r.found
+   DX.typeMatch = 'n/a'; DX.phaseMatch = 'n/a'; DX.recText = 'recorded: not listed';
+   return
+end
+t1 = strrep(DX.type, '3PH', '3PG');  t2 = strrep(r.type, '3PH', '3PG');
+DX.typeMatch = yn(strcmp(t1, t2));
+if isempty(r.phases) || strcmp(r.phases, '-')
+   DX.phaseMatch = 'n/a';
+else
+   DX.phaseMatch = yn(strcmp(DX.phases, r.phases));
+end
+if isempty(r.phases), ph = 'not recorded'; else, ph = r.phases; end
+DX.recText = sprintf('recorded: %s, phase %s (type %s, phase %s)', r.type, ph, ...
+   matchWord(DX.typeMatch), matchWord(DX.phaseMatch));
+end
+function w = matchWord(m)
+% Turns 'YES' / 'no' into 'match' / 'MISMATCH' for the reports.
+switch m
+   case 'YES', w = 'match';
+   case 'no',  w = 'MISMATCH';
+   otherwise,  w = 'n/a';
+end
+end
+function r = lag1corr(x)
+% Lag-1 autocorrelation (persistence of a signal from window to window).
+x = x(isfinite(x)); x = x - mean(x);
+if numel(x) < 3 || all(x == 0), r = NaN; return; end
+r = sum(x(1:end-1) .* x(2:end)) / sum(x.^2);
+end
+function [th, q, nv, U, s] = leakSubspace(M)
+% Recovers the true angles between channels from the DC-leakage residue of
+% non-integer-cycle windows (SVD plane + law of cosines).
+th = nan(1,3); q = 0; nv = nan(1,3); U = []; s = [0 0 0];
+M = M(all(isfinite(M), 2), :);
+if size(M,1) < 10, return; end
+[U, S, V] = svd(M, 'econ');
+s = diag(S).';
+q = s(2) / s(1);
+nv = abs(V(:,3)).';
+a = nv(1); b = nv(2); c = nv(3);
+if max(nv) >= sum(nv) - max(nv), return; end        % no closed triangle
+t2 = pi - acos((a^2 + b^2 - c^2) / (2*a*b));
+t3 = pi - acos((a^2 + c^2 - b^2) / (2*a*c));
+th = [0, -rad2deg(t2), rad2deg(t3)];                 % ABC sequence, theta_A = 0
+end
+function HF = recoverAngles(T, CFG)
+% Applies leakSubspace to voltages and currents to get true phasors, true V0/V1,
+% I2/I1, and chunk-by-chunk estimates used for votes.
+HF.leak = median(abs(T.dcVn(:)), 'omitnan');
+[HF.thV, HF.qV, HF.nV] = leakSubspace(T.dcVn);
+[HF.thI, HF.qI, HF.nI] = leakSubspace(T.dcIn);
+Im = T.m.Iac(:) / norm(T.m.Iac);
+HF.kcl = abs(HF.nI(:).' * Im);                       % 1.0 when Ia+Ib+Ic = 0 holds
+HF.okV = HF.leak >= CFG.hf.leakMin && HF.qV >= CFG.hf.qMin && all(isfinite(HF.thV));
+HF.okI = HF.leak >= CFG.hf.leakMin && HF.qI >= CFG.hf.qMin && all(isfinite(HF.thI)) && HF.kcl >= CFG.hf.kclMin;
+if HF.leak < CFG.hf.leakMin
+   HF.sync = 'clean sync (no DC leakage to use)';
+elseif HF.qV < 0.08
+   HF.sync = 'locked window phase (leakage alternates on one line)';
+else
+   HF.sync = 'drifting/rotating window phase (leakage spans a plane)';
+end
+HF.Vt = T.m.Vac .* exp(1i*deg2rad(HF.thV));
+HF.It = T.m.Iac .* exp(1i*deg2rad(HF.thI));
+HF.seqV = seqComp(HF.Vt);  HF.seqI = seqComp(HF.It);
+HF.V0V1 = abs(HF.seqV(1)) / abs(HF.seqV(2));
+HF.V2V1 = abs(HF.seqV(3)) / abs(HF.seqV(2));
+HF.I0I1 = abs(HF.seqI(1)) / abs(HF.seqI(2));
+HF.I2I1 = abs(HF.seqI(3)) / abs(HF.seqI(2));
+HF.ang21 = rad2deg(angle(HF.seqI(3) / HF.seqI(2)));
+nC = CFG.hf.nChunks; n = size(T.Iac, 1);
+ed = round(linspace(0, n, nC+1));
+nom = exp(1i*deg2rad([0 -120 120]));
+HF.chunk.V0V1 = nan(nC,1); HF.chunk.V2V1 = nan(nC,1); HF.chunk.I2I1 = nan(nC,1);
+HF.chunk.sag = nan(nC,3);  HF.chunk.dI = nan(nC,3);
+% Recover the angles chunk by chunk to get votes and a spread estimate.
+for c = 1:nC
+   r = ed(c)+1 : ed(c+1);
+   thV = leakSubspace(T.dcVn(r,:));  thI = leakSubspace(T.dcIn(r,:));
+   if any(~isfinite([thV thI])), continue; end
+   Vp = median(T.Vac(r,:), 1, 'omitnan') .* exp(1i*deg2rad(thV));
+   Ip = median(T.Iac(r,:), 1, 'omitnan') .* exp(1i*deg2rad(thI));
+   sV = seqComp(Vp);  sI = seqComp(Ip);
+   HF.chunk.V0V1(c) = abs(sV(1)) / abs(sV(2));
+   HF.chunk.V2V1(c) = abs(sV(3)) / abs(sV(2));
+   HF.chunk.I2I1(c) = abs(sI(3)) / abs(sI(2));
+   HF.chunk.sag(c,:) = (abs(sV(2)) - abs(Vp)) / abs(sV(2));     % + = phase below V1
+   HF.chunk.dI(c,:)  = abs(Ip - sI(2)*nom) / abs(sI(2));        % deviation from balanced set
+end
+end
+function [sel, agree, score] = rankVote(HF, nPh)
+% Fallback phase vote: ranks phases by voltage sag and current deviation per
+% chunk and returns the nPh most-affected phases.
+score = zeros(1,3); tops = {};
+% Rank the phases in every chunk by voltage sag and current deviation.
+for c = 1:size(HF.chunk.sag, 1)
+   sg = HF.chunk.sag(c,:); di = HF.chunk.dI(c,:);
+   if any(~isfinite([sg di])), continue; end
+   rs = zeros(1,3); rd = zeros(1,3);
+   [~, o] = sort(sg); rs(o) = 0:2;
+   [~, o] = sort(di); rd(o) = 0:2;
+   rc = rs + rd; score = score + rc;
+   [~, o] = sort(rc, 'descend'); tops{end+1} = sort(o(1:nPh));
+end
+[~, o] = sort(score, 'descend'); sel = sort(o(1:nPh));
+if isempty(tops), agree = 0; else, agree = mean(cellfun(@(x) isequal(x, sel), tops)); end
+end
+function tf = isNormal(T, B, CFG)
+% True if the record matches a healthy baseline within the CFG.normTol* limits.
+Y  = T.m.Iac ./ T.m.Vac;  Yb = B.m.Iac ./ B.m.Vac;
+tf = all(abs(Y./Yb - 1) < CFG.normTolY) && all(abs(T.m.PF - B.m.PF) < CFG.normTolPF) && ...
+    all(abs(T.m.VCF - B.m.VCF) < CFG.normTolVCF) && all(abs(T.m.IFF - B.m.IFF) < CFG.normTolFF);
+end
+function d = wrapTo180local(d)
+% Wraps an angle in degrees to [-180, 180).
+d = mod(d + 180, 360) - 180;
+end
+function printReport(T, H, DX, CFG)
+% Command-window report of one record: load/harmonics, HIF screen, fault type,
+% sequence-component change, impedance, hidden-fault analysis and phase table.
+P = CFG.phaseNames;
+fprintf('  Load / harmonics : %s\n', H.loadType);
+fprintf('     evidence      : %s\n', H.evidence);
+fprintf('  HIF screen       : %s  (unbalance %.1f %%, max Irms %.3f A, rated %.2f A)\n', ...
+   yn(DX.HIF), 100*DX.unbal, max(T.m.Irms), CFG.Irated);
+fprintf('  Fault type       : %s (%s)   phases: %s   confidence: %s\n', DX.type, DX.typeLong, DX.phases, DX.conf);
+if ~strcmp(DX.type,'NONE')
+   fprintf('     baseline      : %s (scaled to test voltage)\n', DX.baseline);
+   fprintf('     |dI| A/B/C    : %.3f / %.3f / %.3f A\n', abs(DX.dI));
+   fprintf('     dI0 dI1 dI2   : %.3f  %.3f  %.3f A   dI0/dI1 %.2f  dI2/dI1 %.2f  ang(dI2/dI0) %.0f deg\n', ...
+       abs(DX.dSeq), DX.I0I1, DX.I2I1, DX.ang20);
+   fprintf('     ground (V CF) : %s (max V CF %.2f)   I/Ibase max %.2f\n', yn(DX.ground), max(T.m.VCF), DX.ratio);
+   fprintf('     Z fault loop  : %.1f %+.1fj ohm  (|Z| %.1f ohm)\n', real(DX.Zf), imag(DX.Zf), abs(DX.Zf));
+end
+% Print any notes the classifier attached.
+for n = 1:numel(DX.notes), fprintf('     note: %s\n', DX.notes{n}); end
+HF = T.HF;
+fprintf('  Hidden-fault analysis:\n');
+fprintf('     window phase  : %s  (leakage %.2f %%, qV %.2f, qI %.2f, KCL %.4f)\n', HF.sync, 100*HF.leak, HF.qV, HF.qI, HF.kcl);
+if HF.okV
+   fprintf('     recovered V   : A 0, B %.1f, C %.1f deg   true V0/V1 %.2f %%  V2/V1 %.2f %%  (chunks %.2f-%.2f %%)\n', ...
+       HF.thV(2), HF.thV(3), 100*HF.V0V1, 100*HF.V2V1, 100*min(HF.chunk.V0V1), 100*max(HF.chunk.V0V1));
+else
+   fprintf('     recovered V   : not available\n');
+end
+if HF.okI
+   fprintf('     recovered I   : A 0, B %.1f, C %.1f deg   true I2/I1 %.1f %%  I0/I1 %.1f %%  ang(I2/I1) %.0f deg\n', ...
+       HF.thI(2), HF.thI(3), 100*HF.I2I1, 100*HF.I0I1, HF.ang21);
+else
+   fprintf('     recovered I   : not available\n');
+end
+fprintf('     HIF signature : steady asym %.2f/%.2f/%.2f %%, |asym| %.2f/%.2f/%.2f %%, persistence %.2f/%.2f/%.2f, CV %.2f/%.2f/%.2f %%, Y excess %+.1f/%+.1f/%+.1f %%\n', ...
+   100*T.m.asymSigned, 100*T.m.asymAbs, T.m.asymLag1, 100*T.m.cv, 100*T.m.Yrel);
+fprintf('     ground        : V crest %s, true V0 %s\n', yn(DX.groundVCF), yn(DX.groundV0));
+fprintf('     type method   : %s\n', DX.hfPath);
+fprintf('     phase method  : %s\n', DX.phasePath);
+fprintf('  >> Detected %s, phase %s  |  %s\n', DX.type, DX.phases, DX.recText);
+fprintf('  >> Fault detected: %s\n     why : %s\n     HIF : %s\n', DX.det.detected, DX.det.why, DX.det.hif);
+fprintf('  %-6s %8s %8s %8s %8s %8s %8s %6s %7s %8s\n','Phase','Iac','Idc','Irms','S(VA)','P(W)','Q(VAR)','PF','THD%','I60(A)');
+% Per-phase table: currents, power, PF, THD and fundamental.
+for k = 1:3
+   fprintf('  %-6s %8.3f %8.3f %8.3f %8.2f %8.2f %8.2f %6.3f %7.1f %8.3f\n', P{k}, T.m.Iac(k), T.m.Idc(k), ...
+       T.m.Irms(k), T.m.S(k), T.m.P(k), T.m.Q(k), T.m.PF(k), T.m.THD(k), T.m.I60(k));
+end
+fprintf('  Total: S %.2f VA, P %.2f W, Q %.2f VAR, PF %.3f;  analyzer EFFICIENCY(P2/P1) median %.1f %%\n', ...
+   T.m.Stot, T.m.Ptot, T.m.Qtot, T.m.PFtot, T.m.eff);
+fprintf('  Sequence (phasor mean): |I0| %.3f  |I1| %.3f  |I2| %.3f A   I0/I1 %.3f  I2/I1 %.3f\n', ...
+   abs(T.m.seq), abs(T.m.seq(1))/abs(T.m.seq(2)), abs(T.m.seq(3))/abs(T.m.seq(2)));
+end
+function s = yn(b), if b, s = 'YES'; else, s = 'no'; end, end
+% Boolean -> 'YES' / 'no'.
+function R = packResult(T, H, DX, CFG)
+% Packs the results of one record into a struct row of the summary CSV.
+R.File = string(T.label);
+R.LoadType = string(H.loadType);
+R.Harmonics = string(yn(H.present));
+R.VFDsignature = string(yn(H.vfdSig));
+R.HIF = string(yn(DX.HIF));
+R.FaultType = string(DX.type);
+R.FaultName = string(DX.typeLong);
+R.FaultedPhases = string(DX.phases);
+R.Confidence = string(DX.conf);
+R.Ground = string(yn(DX.ground));
+R.Zf_R_ohm = real(DX.Zf); R.Zf_X_ohm = imag(DX.Zf); R.Zf_abs_ohm = abs(DX.Zf);
+R.Distance_km = DX.dist_km;
+% Per-phase columns of the summary CSV.
+for k = 1:3
+   p = 'ABC'; p = p(k);
+   R.(['Vac_' p]) = T.m.Vac(k);
+   R.(['Iac_' p]) = T.m.Iac(k);  R.(['Idc_' p]) = T.m.Idc(k);  R.(['Irms_' p]) = T.m.Irms(k);
+   R.(['S_' p]) = T.m.S(k);      R.(['P_' p]) = T.m.P(k);      R.(['Q_' p]) = T.m.Q(k);
+   R.(['PF_' p]) = T.m.PF(k);    R.(['THD_' p]) = T.m.THD(k);  R.(['I60_' p]) = T.m.I60(k);
+   R.(['ICF_' p]) = T.m.ICF(k);  R.(['IFF_' p]) = T.m.IFF(k);  R.(['dI_' p]) = abs(DX.dI(k));
+end
+R.S_tot = T.m.Stot; R.P_tot = T.m.Ptot; R.Q_tot = T.m.Qtot; R.PF_tot = T.m.PFtot;
+R.Eff_P2_P1_pct = T.m.eff;
+R.I0 = abs(T.m.seq(1)); R.I1 = abs(T.m.seq(2)); R.I2 = abs(T.m.seq(3));
+R.I0_I1 = R.I0/R.I1; R.I2_I1 = R.I2/R.I1;
+R.dI0 = abs(DX.dSeq(1)); R.dI1 = abs(DX.dSeq(2)); R.dI2 = abs(DX.dSeq(3));
+R.Unbalance_pct = 100*DX.unbal;
+R.SyncState = string(T.HF.sync);
+R.qV = T.HF.qV; R.qI = T.HF.qI; R.KCL = T.HF.kcl;
+R.trueV0_V1 = maskNaN(T.HF.V0V1, T.HF.okV); R.trueV2_V1 = maskNaN(T.HF.V2V1, T.HF.okV);
+R.trueI2_I1 = maskNaN(T.HF.I2I1, T.HF.okI);
+R.asymSteadyMax_pct = 100*max(abs(T.m.asymSigned)); R.asymPersist = max(T.m.asymLag1);
+R.CVmean_pct = 100*mean(T.m.cv);
+R.TypeMethod = string(DX.hfPath);
+R.PhaseMethod = string(DX.phasePath);
+R.RecordedType = string(DX.rec.type);
+R.RecordedPhases = string(DX.rec.phases);
+R.TypeMatch = string(DX.typeMatch);
+R.PhaseMatch = string(DX.phaseMatch);
+if isfield(DX.SP, 'I2I1'), R.KCL_I2_I1 = DX.SP.I2I1; else, R.KCL_I2_I1 = NaN; end
+R.FaultDetected = string(DX.det.detected);
+R.WhySeqComp = string(DX.det.why);
+R.HIFstatement = string(DX.det.hif);
+R.I2_I1_pct = DX.det.r2; R.I0_I1_pct = DX.det.r0;
+R.I2_I1_healthy_pct = DX.det.b2; R.I0_I1_healthy_pct = DX.det.b0;
+R.I2_I1_alarm_pct = DX.det.a2;   R.I0_I1_alarm_pct = DX.det.a0;
+R.Notes = string(strjoin(DX.notes, ' | '));
+end
+function x = maskNaN(x, ok)
+% Returns NaN when a quantity could not be recovered (ok = false).
+if ~ok, x = NaN; end
+end
+function s = safeName(s)
+% Makes a label safe for a file name.
+s = regexprep(s, '[^\w]', '_');
+end
+function figs = makePlots(T, REF, DX, H, CFG, idx)
+% Figures 1-4: currents vs time (with value legends), 60 Hz Fourier split,
+% HIF screen, and the phasor diagram with the diagnosis table.
+P = CFG.phaseNames;
+cT = [0 0.447 0.741]; cR = [0 0 0];
+[ttl, badLine] = figHeader(T, DX);
+recPh = DX.rec.phases;           % recorded faulted phases, e.g. 'AB'
+Rr = CFG.Irated;  Rp = sqrt(2)*CFG.Irated;     % rated RMS and rated peak
+figs = gobjects(0);
+tT = T.t - T.t(1); tR = REF.t - REF.t(1);
+figs(end+1) = figure(); set(gcf,'Name',['Fig 1 currents - ' T.label],'Color','w');
+T.Ipk = max(abs(T.Imax), abs(T.Imin));  REF.Ipk = max(abs(REF.Imax), abs(REF.Imin));
+qs = {'Iac','Idc','Irms','Ipk'};
+yl = {'I_{ac} (A rms)','I_{dc} (A)','I_{rms}=\surd(I_{dc}^2+I_{ac}^2) (A)','I_{peak} = max(|I_{max}|,|I_{min}|) (A)'};
+tiledlayout(4,3,'TileSpacing','compact');
+% Rows of figure 1: Iac, Idc, Irms, peak current.
+for q = 1:4
+   % Columns of figure 1: phases A, B, C.
+   for k = 1:3
+       nexttile; hold on; grid on; box on;
+       plot(tR, REF.(qs{q})(:,k), '--', 'Color', cR, 'LineWidth', 1);
+       plot(tT, T.(qs{q})(:,k), 'Color', cT, 'LineWidth', 1);
+       if q == 1 || q == 3
+           yline(Rr, '--r', sprintf('rated %.2f A rms', Rr), 'LineWidth', 1.2, 'LabelHorizontalAlignment', 'left');
+       end
+       if q == 4
+           yline(Rp, '--m', sprintf('rated peak %.3f A', Rp), 'LineWidth', 1.2, 'LabelHorizontalAlignment', 'left');
+           yline(sqrt(2)*median(T.Irms(:,k),'omitnan'), ':b', 'sine peak of test I_{rms}', 'LabelHorizontalAlignment', 'left');
+       end
+       if q == 1, phaseTitle(P{k}, recPh); end
+       if k == 1, ylabel(yl{q}); end
+       if q == 4, xlabel('Time (s)'); end
+       if q ~= 2                         % legend with the values: Iac, Irms, Ipeak
+           vT = T.(qs{q})(:,k);  vR = REF.(qs{q})(:,k);
+           legend({sprintf('No-load: median %.3f A', median(vR,'omitnan')), ...
+               sprintf('Test: median %.3f A, max %.3f A', median(vT,'omitnan'), max(vT))}, ...
+               'Location', 'best', 'FontSize', 7, 'AutoUpdate', 'off');
+       end
+       xlim([0 max([tT; tR])]);
+       if q == 1 || q == 3, ylim([0 max([ylim, 1.1*Rr])]); end
+       if q == 4, ylim([0 max([ylim, 1.1*Rp])]); end
+   end
+end
+figs(end+1) = figure(); set(gcf,'Name',['Fig 5 Fourier split - ' T.label],'Color','w');
+tiledlayout(3,1,'TileSpacing','compact');
+% One panel per phase: total, DC, fundamental, harmonics and the 60 Hz reference.
+for k = 1:3
+   W = T.W(k); tm = 1e3*W.t;
+   nexttile; hold on; grid on; box on;
+   plot(tm, W.i, 'Color', cT, 'LineWidth', 1.4);
+   plot(tm, W.dc, 'Color', [0.47 0.67 0.19], 'LineWidth', 1.2);
+   plot(tm, W.fund, 'Color', [0.85 0.33 0.1], 'LineWidth', 1.2);
+   plot(tm, W.harm, 'Color', [0.49 0.18 0.56]);
+   plot(tm, sqrt(2)*W.I60*W.ref, '--', 'Color', [0 0 0], 'LineWidth', 2.2);
+   yline(Rr, ':r', 'HandleVisibility', 'off'); yline(-Rr, ':r', 'HandleVisibility', 'off');
+   yline(Rp, ':m', 'HandleVisibility', 'off'); yline(-Rp, ':m', 'HandleVisibility', 'off');
+   ylabel(['i_' P{k} ' (A)']);
+   title(sprintf('Phase %s%s: DC %.3f A, I_{60} %.3f A, I_h %.3f A, THD %.0f %%%s', P{k}, recMark(P{k}, recPh), ...
+       mean(W.dc), W.I60, W.Ih, W.THD, ternary(W.fitOK,'',' (fit approx.)')), 'FontSize', 8, ...
+       'Color', recColor(P{k}, recPh));
+   if k == 1, legend({'total','DC','60 Hz fund.','harmonics','60 Hz reference sine (black dashed)'},'Location','eastoutside','FontSize',7); end
+   if k == 3, xlabel('Time (ms)'); end
+end
+figs(end+1) = figure(); set(gcf,'Name',['Fig 7 HIF screen - ' T.label],'Color','w');
+tiledlayout(1,3,'TileSpacing','compact');
+nexttile; hold on; grid on; box on;
+plot(tR, 100*REF.unbal, '--', 'Color', cR);
+plot(tT, 100*T.unbal, 'Color', cT);
+yline(100*CFG.hifUnbalTol, ':r', 'HIF limit');
+xlabel('Time (s)'); ylabel('(I_{max}-I_{min})/I_{mean} (%)'); title('Phase-current unbalance per window');
+legend({'No-load ref','Test'},'Location','best');
+nexttile; hold on; grid on; box on;
+bh = bar(categorical(phaseCats(P, recPh), phaseCats(P, recPh)), [REF.m.Irms(:) abs(DX.Iexp(:)) T.m.Irms(:)]);
+bh(1).FaceColor = [0.3 0.3 0.3]; bh(2).FaceColor = [0.7 0.7 0.7]; bh(3).FaceColor = cT;
+yline(Rr, '--r', sprintf('rated %.2f A rms', Rr), 'LineWidth', 1.3);
+ylim([0 max([ylim, 1.15*Rr])]);
+legend({'No-load ref','Healthy baseline (scaled)','Test'},'Location','best');
+ylabel('I_{rms} (A)');
+title(sprintf('HIF: %s  (unbalance %.1f %%)', yn(DX.HIF), 100*DX.unbal));
+nexttile; hold on; grid on; box on;
+pkR = median(REF.Ipk, 1, 'omitnan');  pkT = median(T.Ipk, 1, 'omitnan');
+bh = bar(categorical(phaseCats(P, recPh), phaseCats(P, recPh)), [pkR(:) sqrt(2)*T.m.Irms(:) pkT(:)]);
+bh(1).FaceColor = [0.3 0.3 0.3]; bh(2).FaceColor = [0.6 0.75 0.95]; bh(3).FaceColor = cT;
+yline(Rp, '--m', sprintf('rated peak %.3f A', Rp), 'LineWidth', 1.3);
+ylim([0 max([ylim, 1.15*Rp])]);
+legend({'No-load ref peak','Sine peak of test I_{rms}','Test measured peak'},'Location','best');
+ylabel('I_{peak} (A)'); title('Peak current vs rated peak');
+figs(end+1) = plotPhasorDiagram(T, REF, DX, H, CFG, ttl, badLine, recPh);
+end
+function [ttl, badLine] = figHeader(T, DX)
+% Builds the title text / bad-phase line for a record (kept for reuse).
+ttl = sprintf('%s  |  detected: %s, phase %s', strrep(T.label,'_','\_'), DX.type, DX.phases);
+if DX.rec.found
+   ttl = sprintf('%s  |  %s', ttl, DX.recText);
+end
+badLine = badPhaseLine(DX);
+end
+function phaseTitle(ph, recPh)
+% Phase panel title, red with '- FAULTED (recorded)' for a bad phase.
+title(['Phase ' ph recMark(ph, recPh)], 'Color', recColor(ph, recPh));
+end
+function s = recMark(ph, recPh)
+% Suffix marking a recorded bad phase.
+if ~isempty(recPh) && ~strcmp(recPh, '-') && any(recPh == ph)
+   s = '  - FAULTED (recorded)';
+else
+   s = '';
+end
+end
+function c = recColor(ph, recPh)
+% Red for a recorded bad phase, black otherwise.
+if isempty(recMark(ph, recPh)), c = [0 0 0]; else, c = [0.8 0 0]; end
+end
+function c = textwrapSimple(str, w)
+% Splits a long string into lines of at most w characters.
+words = strsplit(str, ' '); c = {}; ln = '';
+% Add words until the line would exceed the width.
+for k = 1:numel(words)
+   if numel(ln) + numel(words{k}) + 1 > w && ~isempty(ln)
+       c{end+1} = ln; ln = words{k};
+   elseif isempty(ln)
+       ln = words{k};
+   else
+       ln = [ln ' ' words{k}];
+   end
+end
+if ~isempty(ln), c{end+1} = ln; end
+end
+function out = ternary(c, a, b)
+% Inline if: returns a when c is true, b otherwise.
+if c, out = a; else, out = b; end
+end
+function L = badPhaseLine(DX)
+% One-line description of the recorded bad phase(s) for a record.
+r = DX.rec;
+if ~r.found
+   L = 'Recorded bad phase(s): file name not in CFG.recorded';
+elseif strcmp(r.type, 'NONE')
+   L = '\color[rgb]{0 0.5 0}\bfRecorded: normal operation (no bad phase)';
+elseif isempty(r.phases)
+   L = sprintf('\\color{red}\\bfRecorded fault %s - bad phase not recorded\\rm\\color{black}   (detected: %s)', r.type, DX.phases);
+else
+   L = sprintf('\\color{red}\\bfBAD PHASE(S) (recorded %s): %s\\rm\\color{black}   |   detected: %s (%s)', ...
+       r.type, strjoin(cellstr(r.phases(:)).', ', '), DX.phases, matchWord(DX.phaseMatch));
+end
+end
+function c = phaseCats(P, recPh)
+% Bar-chart category names with '(bad)' added to the bad phase(s).
+c = P;
+% Mark the bad phase(s) in the category names.
+for k = 1:numel(P)
+   if ~isempty(recMark(P{k}, recPh)), c{k} = [P{k} ' (bad)']; end
+end
+end
+function DX = explainDetection(T, DX, CFG)
+% Builds the detection-table row: fault detected or not, and why in terms of
+% I2/I1, I0/I1 vs the healthy alarm and the ideal dI signature; HIF statement.
+d.r2 = 100*abs(T.m.seq(3))/abs(T.m.seq(2));   d.r0 = 100*abs(T.m.seq(1))/abs(T.m.seq(2));
+d.b2 = 100*abs(DX.Bseq(3))/abs(DX.Bseq(2));   d.b0 = 100*abs(DX.Bseq(1))/abs(DX.Bseq(2));
+d.a2 = max(CFG.seqAlarmMinPct, d.b2 + CFG.seqAlarmMarginPct);
+d.a0 = max(CFG.seqAlarmMinPct, d.b0 + CFG.seqAlarmMarginPct);
+hi2 = d.r2 > d.a2;  hi0 = d.r0 > d.a0;
+cmp = @(x, a) ternary(x > a, '>', '<=');
+ratioTxt = sprintf('I2/I1 = %.1f %% (healthy %.1f %%, alarm %.1f %%: %s); I0/I1 = %.1f %% (healthy %.1f %%, alarm %.1f %%: %s)', ...
+   d.r2, d.b2, d.a2, cmp(d.r2, d.a2), d.r0, d.b0, d.a0, cmp(d.r0, d.a0));
+if DX.rec.found && ~strcmp(DX.rec.type, 'NONE'), typ = DX.rec.type; src = 'recorded';
+else, typ = DX.type; src = 'detected'; end
+if ~isempty(DX.normalMatch)
+   d.detected = 'NO';
+   d.why = sprintf('%s -> sequence ratios at healthy level; currents, PF and waveform match "%s".', ratioTxt, DX.normalMatch);
+   if hi2 || hi0
+       d.why = [d.why ' (A ratio is above its alarm, but every per-phase quantity matches the baseline.)'];
+   end
+   if DX.rec.found && ~strcmp(DX.rec.type, 'NONE')
+       d.why = [d.why sprintf(' NOTE: recorded as %s phase %s - fault hidden (possible high-impedance fault).', DX.rec.type, DX.rec.phases)];
+   end
+   d.hif = 'no fault detected';
+   if DX.rec.found && ~strcmp(DX.rec.type, 'NONE'), d.hif = 'POSSIBLE - recorded fault not visible in the data'; end
+   DX.det = d; return
+end
+key = typ; if strcmp(key,'3PH'), key = 'PH3'; elseif strcmp(key,'3PG'), key = 'PG3'; end
+if isfield(CFG.expectSig, key), ex = CFG.expectSig.(key); else, ex = [NaN NaN]; end
+sigTxt = sprintf('dI0/dI1 = %.0f %%, dI2/dI1 = %.0f %% (ideal %s %s: %.0f %% / %.0f %%)', ...
+   100*DX.I0I1, 100*DX.I2I1, src, typ, ex(1), ex(2));
+ev = {};
+if DX.ratio > 1 + CFG.normTolY, ev{end+1} = sprintf('overcurrent I/Ibase = %.2f', DX.ratio); end
+if DX.ratio < 1 - CFG.normTolY, ev{end+1} = sprintf('current drop I/Ibase = %.2f', DX.ratio); end
+if DX.groundVCF, ev{end+1} = sprintf('V crest %.2f >= %.2f (ground)', max(T.m.VCF), CFG.vcfGround); end
+if DX.groundV0,  ev{end+1} = sprintf('true V0/V1 = %.1f %%', 100*T.HF.V0V1); end
+ev{end+1} = 'Y, PF and crest/form factor differ from every healthy baseline';
+if hi2 || hi0
+   d.detected = 'YES - sym. comp.';
+   d.why = sprintf('%s. %s.', ratioTxt, sigTxt);
+else
+   d.detected = 'YES - hidden in sym. comp.';
+   switch key
+       case {'SLG','SLI','DLG','DLI'}
+           need = sprintf('a %s should push I2/I1 above %.1f %% and I0/I1 above %.1f %%', typ, d.a2, d.a0);
+       case 'LL'
+           need = sprintf('an LL should push I2/I1 above %.1f %%', d.a2);
+       otherwise
+           need = 'a balanced 3-phase fault leaves I2/I1 and I0/I1 at healthy levels (expected)';
+   end
+   d.why = sprintf('I2/I1 = %.1f %%, I0/I1 = %.1f %% (healthy %.1f / %.1f %%) but %s. %s. Detected by: %s.', ...
+       d.r2, d.r0, d.b2, d.b0, need, sigTxt, strjoin(ev, '; '));
+   if T.HF.okI
+       d.why = [d.why sprintf(' Recovered-angle (true) I2/I1 = %.1f %%.', 100*T.HF.I2I1)];
+   end
+end
+mx = max(T.m.Irms);
+if DX.HIF
+   d.hif = sprintf('YES - phase currents equal within %.1f %% (<= %.0f %%), max Irms %.2f A <= %.2f A rated', ...
+       100*DX.unbal, 100*CFG.hifUnbalTol, mx, CFG.Irated);
+   if ~(hi2 || hi0), d.hif = [d.hif '; not visible in sym. comp.']; end
+else
+   why = {};
+   if DX.unbal > CFG.hifUnbalTol, why{end+1} = sprintf('unbalance %.1f %% > %.0f %%', 100*DX.unbal, 100*CFG.hifUnbalTol); end
+   if mx > CFG.Irated, why{end+1} = sprintf('Irms %.2f A > %.2f A', mx, CFG.Irated); end
+   d.hif = ['no - ' strjoin(why, ', ')];
+end
+DX.det = d;
+end
+function printDetectionTable(S)
+% Prints the File | Fault detected | Why | HIF table with word-wrapped columns.
+w = [30 26 70 34];
+hdr = {'File', 'Fault detected', 'Why (symmetrical-component relationship)', 'High-impedance fault'};
+sep = repmat('-', 1, sum(w) + 3*numel(w));
+fprintf('\n%s\n FAULT DETECTION TABLE\n%s\n', sep, sep);
+fprintf(' %-*s | %-*s | %-*s | %-*s\n', w(1), hdr{1}, w(2), hdr{2}, w(3), hdr{3}, w(4), hdr{4});
+fprintf('%s\n', sep);
+% One wrapped table row per evaluated file.
+for r = 1:height(S)
+   cols = {textwrapSimple(char(S.File(r)), w(1)), textwrapSimple(char(S.FaultDetected(r)), w(2)), ...
+           textwrapSimple(char(S.WhySeqComp(r)), w(3)), textwrapSimple(char(S.HIFstatement(r)), w(4))};
+   nL = max(cellfun(@numel, cols));
+   % Pad every column to the same number of lines.
+   for k = 1:4, cols{k}(end+1:nL) = {''}; end
+   % Print the row line by line.
+   for L = 1:nL
+       fprintf(' %-*s | %-*s | %-*s | %-*s\n', w(1), cols{1}{L}, w(2), cols{2}{L}, ...
+           w(3), cols{3}{L}, w(4), cols{4}{L});
+   end
+   fprintf('%s\n', sep);
+end
+end
+function figs = makeDLGFigures(T, H, BD, BM, BV, CFG, CFGd)
+% Figures 5-7 (from the DLG script): stationarity, deviation map and comparison
+% with the no-load transformer.
+figs = gobjects(0);
+fprintf('  Figures 5-7 (ported): analysing %s\n  ', T.label);
+[C, A] = prepDLG(T, H, BM, BV, CFGd);
+n0 = 9;
+before = findall(groot, 'Type', 'figure');
+plotStationarity  (A, BD, C, n0+4,  4);
+plotDeviationMap  (A, BD, C, n0+9,  9);
+plotComparison    (A, BD, C, n0+10, 10);
+after = findall(groot, 'Type', 'figure');
+isNew = true(size(after));
+% Keep only the figures that the DLG plot functions just created.
+for j = 1:numel(after), isNew(j) = ~any(before == after(j)); end
+figs = after(isNew);
+end
+function [med, mad] = unbRefFrom(Tb, win)
+% Median and MAD of the phase-current unbalance of a healthy record (alarm level).
+Imat  = Tb.Iac;
+Imean = mean(Imat, 2, 'omitnan');
+unb   = 100 * max(abs(Imat - Imean), [], 2) ./ max(Imean, eps);
+sel   = true(size(unb));
+if win > 0
+   sel = Tb.t <= Tb.t(1) + win;
+   if nnz(sel) < 3, sel = true(size(unb)); end
+end
+b   = unb(sel);  b = b(isfinite(b));
+med = median(b);
+mad = median(abs(b - med));
+end
+function fig = plotPhasorDiagram(T, REF, DX, H, CFG, ttl, badLine, recPh)
+% Figure 4: phase-current phasors (test, no-load, healthy baseline) on a polar
+% grid plus a value / diagnosis table.
+P  = CFG.phaseNames;
+pc = [0.80 0.10 0.10; 0.10 0.55 0.20; 0.10 0.30 0.85];
+deg = char(176);
+fig = figure('Name', sprintf('Fig 8 Phasor diagram + diagnosis - %s', T.label), 'Color', 'w', ...
+            'Position', [40 40 1500 860]);
+tl = tiledlayout(fig, 1, 3, 'TileSpacing', 'compact', 'Padding', 'compact');
+Pt = T.m.Iph;  Pr = REF.m.Iph;  Pe = DX.Iexp;
+S  = seqComp(Pt);  Sr = seqComp(Pr);
+Rm = 1.22 * max(abs([Pt Pr Pe]));
+ax = nexttile(tl, [1 2]); hold(ax, 'on'); box(ax, 'on'); axis(ax, 'equal');
+G.fontSize = 12;
+drawPolarGrid(ax, Rm, G);
+hs = gobjects(0);
+% Test phasors (bad phase drawn thicker and labelled).
+for p = 1:3
+   bad = ~isempty(recMark(P{p}, recPh));
+   tag = ''; if bad, tag = ' (bad)'; end
+   hs(end+1) = quiver(ax, 0, 0, real(Pt(p)), imag(Pt(p)), 0, 'Color', pc(p,:), 'LineWidth', 2.6 + bad, ...
+       'MaxHeadSize', 0.35, 'DisplayName', sprintf('I_%s = %.4f A \\angle %.1f%s%s', P{p}, abs(Pt(p)), ...
+       rad2deg(angle(Pt(p))), deg, tag));
+   lr = abs(Pt(p)) + 0.07*Rm;
+   if bad, lc = [0.85 0 0]; else, lc = pc(p,:); end
+   text(ax, lr*cos(angle(Pt(p))), lr*sin(angle(Pt(p))), ['I_' P{p} tag], 'Color', lc, ...
+       'FontWeight', 'bold', 'HorizontalAlignment', 'center');
+end
+% No-load transformer phasors (dashed).
+for p = 1:3
+   hs(end+1) = quiver(ax, 0, 0, real(Pr(p)), imag(Pr(p)), 0, 'Color', pc(p,:)*0.5 + 0.5, ...
+       'LineWidth', 1.6, 'LineStyle', '--', 'MaxHeadSize', 0.25, ...
+       'DisplayName', sprintf('No-load I_%s = %.4f A \\angle %.1f%s', P{p}, abs(Pr(p)), rad2deg(angle(Pr(p))), deg));
+end
+% Healthy-baseline phasors scaled to the test voltage (dotted).
+for p = 1:3
+   hs(end+1) = quiver(ax, 0, 0, real(Pe(p)), imag(Pe(p)), 0, 'Color', pc(p,:)*0.7 + 0.3, ...
+       'LineWidth', 1.4, 'LineStyle', ':', 'MaxHeadSize', 0.25, ...
+       'DisplayName', sprintf('Healthy I_%s = %.4f A \\angle %.1f%s', P{p}, abs(Pe(p)), rad2deg(angle(Pe(p))), deg));
+end
+xlim(ax, [-Rm Rm]*1.12); ylim(ax, [-Rm Rm]*1.12);
+xlabel(ax, 'Real (A)'); ylabel(ax, 'Imaginary (A)');
+legend(ax, hs, 'Location', 'southwest', 'FontSize', 8);
+axT = nexttile(tl); axis(axT, 'off');
+tb = {};
+tb{end+1} = 'Phase currents (test)';
+% Table: magnitude, angle, lag and PF of each test phase current.
+for p = 1:3
+   bad = ~isempty(recMark(P{p}, recPh)); tag = ''; if bad, tag = '  <- BAD'; end
+   tb{end+1} = sprintf('  I%s = %6.4f A @ %7.2f deg%s', P{p}, abs(Pt(p)), rad2deg(angle(Pt(p))), tag);
+   tb{end+1} = sprintf('       lags V%s by %5.2f deg (PF %.3f)', P{p}, T.m.PA(p), T.m.PF(p));
+end
+tb{end+1} = '';
+tb{end+1} = 'Sequence currents (of averaged phasors)';
+tb{end+1} = sprintf('  |I1| = %.4f A @ %7.2f deg', abs(S(2)), rad2deg(angle(S(2))));
+tb{end+1} = sprintf('  |I2| = %.4f A @ %7.2f deg', abs(S(3)), rad2deg(angle(S(3))));
+tb{end+1} = sprintf('  |I0| = %.4f A @ %7.2f deg', abs(S(1)), rad2deg(angle(S(1))));
+tb{end+1} = sprintf('  I2/I1 = %.3f %%  (healthy %.2f %%, alarm %.2f %%)', DX.det.r2, DX.det.b2, DX.det.a2);
+tb{end+1} = sprintf('  I0/I1 = %.3f %%  (healthy %.2f %%, alarm %.2f %%)', DX.det.r0, DX.det.b0, DX.det.a0);
+tb{end+1} = sprintf('  Supply  %.1f V (mean of VA, VB, VC)', mean(T.m.Vac));
+tb{end+1} = '';
+tb{end+1} = 'No-load transformer (dashed)';
+% Table: no-load phase currents for comparison.
+for p = 1:3
+   tb{end+1} = sprintf('  I%s = %6.4f A @ %7.2f deg', P{p}, abs(Pr(p)), rad2deg(angle(Pr(p))));
+end
+tb{end+1} = sprintf('  I2/I1 = %.3f %%   I0/I1 = %.3f %%', 100*abs(Sr(3))/abs(Sr(2)), 100*abs(Sr(1))/abs(Sr(2)));
+tb{end+1} = sprintf('  Supply  %.1f V', mean(REF.m.Vac));
+tb{end+1} = '';
+tb{end+1} = 'Diagnosis';
+tb{end+1} = sprintf('  Detected : %s, phase %s (%s)', DX.type, DX.phases, DX.conf);
+if DX.rec.found
+   tb{end+1} = sprintf('  Recorded : %s, bad phase(s) %s', DX.rec.type, ternary(isempty(DX.rec.phases), 'not recorded', DX.rec.phases));
+end
+tb{end+1} = sprintf('  Fault detected: %s', DX.det.detected);
+tb{end+1} = sprintf('  HIF      : %s', yn(DX.HIF));
+tb{end+1} = sprintf('  Ground   : %s (max V CF %.2f)', yn(DX.ground), max(T.m.VCF));
+tb{end+1} = sprintf('  Load     : %s', ternary(H.vfdSig, 'VFD signature', ternary(H.present, 'harmonics present', 'linear')));
+tb{end+1} = sprintf('  dI0 dI1 dI2 = %.3f %.3f %.3f A', abs(DX.dSeq));
+if isfinite(DX.Zf)
+   tb{end+1} = sprintf('  Z loop   = %.1f %+.1fj ohm', real(DX.Zf), imag(DX.Zf));
+end
+if isfinite(DX.dist_km), tb{end+1} = sprintf('  Distance = %.3f km', DX.dist_km); end
+text(axT, 0, 1, tb, 'Units', 'normalized', 'VerticalAlignment', 'top', ...
+   'FontName', get(groot, 'FixedWidthFontName'), 'FontSize', 10, 'Interpreter', 'none');
+end
+function [t, i] = cycWave(TT, k, CFG, phi)
+% One 60 Hz cycle of the rebuilt current of phase k, fundamental at phase phi.
+N  = CFG.pdf.nPts;
+t  = (0:N).' / (N * CFG.fSys);
+th = 2*pi*CFG.fSys*t + phi;
+h  = CFG.harmOrders(:);
+c  = TT.W(k).c(:);
+g  = cos(th) + cos(th * h.') * c;
+r  = sqrt(mean(g(1:end-1).^2));
+i  = TT.m.Idc(k) + TT.m.Iac(k) / max(r, eps) * g;
+end
+function M = pdfMetrics(T, BM, REF, k, CFG)
+% One-cycle shape metrics of phase k vs a pure 60 Hz sine of the same Irms:
+% peak (orange box between the crossings), slope (green box), form factor.
+Tc  = 1 / CFG.fSys;
+phi = -pi/2;                                   % cos(wt - pi/2) = sin(wt)
+[t, it] = cycWave(T,   k, CFG, phi);
+[~, im] = cycWave(BM,  k, CFG, phi);
+[~, i0] = cycWave(REF, k, CFG, phi);
+w = 2*pi*CFG.fSys;
+M.t = t; M.it = it; M.im = im; M.i0 = i0;
+M.Irms  = T.m.Irms(k);
+M.is    = sqrt(2) * M.Irms * sin(w*t);                      % pure 60 Hz sine, test I_rms
+M.IpkS  = sqrt(2) * M.Irms;
+M.Irated   = CFG.Irated;
+M.IpkRated = sqrt(2) * CFG.Irated;
+M.IrmsM = BM.m.Irms(k);
+M.IpkM  = max(abs(im));
+half = t <= Tc/2;
+[M.Ipk, ix] = max(it .* half);   M.tPk = t(ix);
+M.tPkS  = Tc/4;
+M.dtPk  = M.tPk - M.tPkS;
+M.IpkMeas = median(max(abs(T.Imax(:,k)), abs(T.Imin(:,k))), 'omitnan');
+M.dIpk  = M.Ipk - M.IpkS;  M.dIpkPct = 100*M.dIpk / M.IpkS;
+M.FFs    = pi / (2*sqrt(2));                                % 1.1107
+ff = @(x) sqrt(mean(x(1:end-1).^2)) / mean(abs(x(1:end-1)));
+M.FFsNum = ff(M.is);
+M.FFt    = T.m.IFF(k);                                      % measured
+M.FFplot = ff(it);
+M.FFm    = BM.m.IFF(k);
+M.dFFpct = 100*(M.FFt / M.FFs - 1);
+n0 = max(2, round(0.02*numel(t)));
+M.slopeT = (it(n0) - it(1)) / (t(n0) - t(1)) / 1000;        % A/ms
+M.slopeS = 2*pi*CFG.fSys * M.IpkS / 1000;                   % A/ms
+M.slopePct = 100*(M.slopeT / M.slopeS - 1);
+tol = CFG.pdf.devTol * M.IpkS;
+dev = abs(it - M.is);
+dt  = t(2) - t(1);
+rise = t <= max(M.tPk, M.tPkS);
+ex = rise & dev > tol;
+M.greenDt = 1000 * nnz(ex) * dt;
+if any(ex)
+   tt = t(ex);  M.greenT = 1000*[tt(1) tt(end)];
+   sel = t >= tt(1) & t <= tt(end);
+   M.greenI = [min([it(sel); M.is(sel)]) max([it(sel); M.is(sel)])];
+else
+   M.greenT = [NaN NaN];  M.greenI = [NaN NaN];
+end
+M.orange = crossBox(t, it, M.is, Tc, CFG);
+M.orangeDt = M.orange.dt;
+nearPk = abs(M.is) >= 0.85 * M.IpkS;
+M.maskPeak  = dev > tol & nearPk;
+M.maskSlope = dev > tol & ~nearPk;
+end
+function pdfPanel1(ax, M, CFG, k, recPh, showLeg)
+% Draws one phase of figure 8: test, pure sine, motor+transformer, no-load,
+% rated lines, orange (peak) and green (slope) boxes.
+P = CFG.phaseNames;
+hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on');
+tms = 1000*M.t;  Tm = 1000/CFG.fSys;
+cO = [0.95 0.55 0.00]; cG = [0.10 0.60 0.20];
+h = gobjects(0); lg = {};
+h(end+1) = plot(ax, [0 Tm], [ M.Irated  M.Irated], '--', 'Color', [0.2 0.2 0.2], 'LineWidth', 1.1); lg{end+1} = sprintf('Rated I_{rms} \\pm%.2f A', M.Irated);
+plot(ax, [0 Tm], [-M.Irated -M.Irated], '--', 'Color', [0.2 0.2 0.2], 'LineWidth', 1.1, 'HandleVisibility', 'off');
+h(end+1) = plot(ax, [0 Tm], [ M.IpkRated  M.IpkRated], '--', 'Color', [0.85 0 0.85], 'LineWidth', 1.1); lg{end+1} = sprintf('Rated I_{pk} \\pm%.5f A', M.IpkRated);
+plot(ax, [0 Tm], [-M.IpkRated -M.IpkRated], '--', 'Color', [0.85 0 0.85], 'LineWidth', 1.1, 'HandleVisibility', 'off');
+h(end+1) = plot(ax, tms, M.i0, ':', 'Color', [0 0 0], 'LineWidth', 1.4);          lg{end+1} = 'No-load transformer';
+if ~(isfield(CFG, 'mode') && CFG.mode.noLoadOnly)    % option 4 has no motor baseline
+   h(end+1) = plot(ax, tms, M.im, '-.', 'Color', [0.45 0.45 0.45], 'LineWidth', 1.5); lg{end+1} = sprintf('Motor + transformer (FF %.3f)', M.FFm);
+end
+h(end+1) = plot(ax, tms, M.is, '--', 'Color', [0 0.45 0.85], 'LineWidth', 1.5);    lg{end+1} = sprintf('Pure 60 Hz sine, test I_{rms} (FF %.4f)', M.FFs);
+h(end+1) = plot(ax, tms, M.it, '-', 'Color', [0.85 0.1 0.1], 'LineWidth', 2.0);    lg{end+1} = sprintf('Test (FF %.3f)', M.FFt);
+plot(ax, [0 Tm], [0 0], 'k-', 'LineWidth', 0.6, 'HandleVisibility', 'off');
+O = M.orange;
+if O.dt > 0
+   rectangle(ax, 'Position', [O.t(1), O.i(1), O.dt, max(O.height, 1e-3)], 'EdgeColor', cO, 'LineWidth', 2.2);
+   plot(ax, O.tCross, O.iCross, 'o', 'MarkerSize', 6, 'MarkerFaceColor', cO, 'MarkerEdgeColor', 'k', 'HandleVisibility', 'off');
+   text(ax, mean(O.t), O.i(2), sprintf('I_{pk} %.3f A (%+.1f %% vs sine)', O.Ipk, O.dIpkPct), ...
+       'Color', cO, 'FontWeight', 'bold', 'HorizontalAlignment', 'center', 'VerticalAlignment', 'bottom', 'FontSize', 8);
+   text(ax, O.t(2), mean(O.i), sprintf('  \\Deltat_{deviation} = %.3f ms\n  height %.3f A', O.dt, O.height), ...
+       'Color', cO, 'FontWeight', 'bold', 'FontSize', 8);
+end
+if all(isfinite(M.greenT)) && diff(M.greenT) > 0
+   rectangle(ax, 'Position', [M.greenT(1), M.greenI(1), diff(M.greenT), max(diff(M.greenI), 1e-3)], ...
+       'EdgeColor', cG, 'LineWidth', 2);
+   text(ax, mean(M.greenT), M.greenI(1), sprintf('\\Deltat_{deviation} = %.3f ms\nFF %+.1f %%', M.greenDt, M.dFFpct), ...
+       'Color', cG, 'FontWeight', 'bold', 'HorizontalAlignment', 'center', 'VerticalAlignment', 'top', 'FontSize', 8);
+else
+   text(ax, 0.3, -0.1*M.IpkRated, sprintf('slope within %.0f %% of sine', 100*CFG.pdf.devTol), 'Color', cG, 'FontSize', 8);
+end
+h(end+1) = plot(ax, NaN, NaN, '-', 'Color', cO, 'LineWidth', 2.2); lg{end+1} = 'Orange: test vs sine (between crossings)';
+h(end+1) = plot(ax, NaN, NaN, '-', 'Color', cG, 'LineWidth', 2);   lg{end+1} = 'Green: slope deviation (form factor)';
+xlim(ax, [0 Tm]);
+yl = 1.22 * max([M.IpkRated, max(abs(M.it)), max(abs(M.im)), max(abs(M.i0))]);
+ylim(ax, [-yl yl]);
+xlabel(ax, sprintf('Time (ms), one %g Hz cycle = %.4f ms', CFG.fSys, Tm));
+ylabel(ax, 'Phase current, i(t) (A)');
+title(ax, sprintf('Phase %s%s', P{k}, recMark(P{k}, recPh)), 'Color', recColor(P{k}, recPh));
+if showLeg, legend(ax, h, lg, 'Location', 'southoutside', 'FontSize', 7, 'NumColumns', 2); end
+end
+function W3 = pdfThreePhase(T, CFG)
+% Three phase currents over one cycle with their relative phase; finds the
+% peaks, troughs, peak/trough time differences and the phase intersections.
+Tc = 1 / CFG.fSys;
+phi = [T.W.phi] - pi/2;                         % analyzer convention
+W3.angleSrc = 'analyzer convention (nominal voltage angles, measured power angles)';
+if CFG.pdf.useRecoveredAngles && T.HF.okI
+   phi = T.W(1).phi - pi/2 + deg2rad(T.HF.thI);   % recovered inter-phase angles
+   W3.angleSrc = 'recovered inter-phase angles (DC-leakage method)';
+end
+% Rebuild each phase over one cycle with its true relative phase.
+for k = 1:3
+   [t, i] = cycWave(T, k, CFG, phi(k));
+   W3.i(:,k) = i;
+end
+W3.t = t;
+one = t < Tc;                                   % [0, T) for periodic searches
+% Peak and trough (value and time) of each phase inside one cycle.
+for k = 1:3
+   [W3.pk(k), a] = max(W3.i(one,k));  W3.tPk(k) = t(a);
+   [W3.tr(k), b] = min(W3.i(one,k));  W3.tTr(k) = t(b);
+end
+pr = [1 2; 1 3; 2 3];
+W3.pairs = pr;
+W3.ideal = [Tc/3, 2*Tc/3, Tc/3];
+% Delta-t between phase pairs 1-2, 1-3, 2-3 for peaks and troughs.
+for q = 1:3
+   W3.dtPk(q) = mod(W3.tPk(pr(q,2)) - W3.tPk(pr(q,1)), Tc);
+   W3.dtTr(q) = mod(W3.tTr(pr(q,2)) - W3.tTr(pr(q,1)), Tc);
+end
+W3.xT = {}; W3.xI = {};
+% Times where two phase currents cross (linear interpolation of sign changes).
+for q = 1:3
+   d = W3.i(:,pr(q,1)) - W3.i(:,pr(q,2));
+   s = find(d(1:end-1) .* d(2:end) < 0);
+   tx = t(s) - d(s) .* (t(s+1) - t(s)) ./ (d(s+1) - d(s));
+   ix = interp1(t, W3.i(:,pr(q,1)), tx);
+   W3.xT{q} = tx;  W3.xI{q} = ix;
+end
+xs = []; xi = []; xp = {};
+% Collect every crossing in one list, sorted left to right later.
+for q = 1:3
+   k = W3.xT{q}(:) < Tc - 1e-12;
+   xs = [xs; W3.xT{q}(k)]; xi = [xi; W3.xI{q}(k)];
+   xp = [xp; repmat({sprintf('%s-%s', CFG.phaseNames{pr(q,1)}, CFG.phaseNames{pr(q,2)})}, nnz(k), 1)];
+end
+[W3.xsT, o] = sort(xs);  W3.xsI = xi(o);  W3.xsPair = xp(o);
+end
+function pdfPanel2(ax, axL, W3, CFG)
+% Draws figure 10: the three phase currents with peaks, troughs and numbered
+% intersections, plus the delta-t / intersection tables underneath.
+P = CFG.phaseNames;
+Tc = 1/CFG.fSys;  Tm = 1000*Tc;  tms = 1000*W3.t;
+cc = [0.85 0.10 0.10; 0.55 0.15 0.75; 0.10 0.60 0.20];       % 1 red, 2 purple, 3 green
+R = CFG.Irated; Rp = sqrt(2)*R;
+hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on');
+plot(ax, [0 Tm], [R R], '--', 'Color', [0.3 0.3 0.3], 'HandleVisibility', 'off');
+plot(ax, [0 Tm], [-R -R], '--', 'Color', [0.3 0.3 0.3], 'HandleVisibility', 'off');
+plot(ax, [0 Tm], [Rp Rp], '--', 'Color', [0.85 0 0.85], 'HandleVisibility', 'off');
+plot(ax, [0 Tm], [-Rp -Rp], '--', 'Color', [0.85 0 0.85], 'HandleVisibility', 'off');
+plot(ax, [0 Tm], [0 0], 'k-', 'LineWidth', 0.6, 'HandleVisibility', 'off');
+h = gobjects(1,3);
+% Guide lines, markers and 1p/1t labels at each phase's peak and trough.
+for k = 1:3
+   h(k) = plot(ax, tms, W3.i(:,k), 'Color', cc(k,:), 'LineWidth', 2, ...
+       'DisplayName', sprintf('%d (I_%s): peak %.3f A @ %.3f ms, trough %.3f A @ %.3f ms', k, P{k}, ...
+       W3.pk(k), 1000*W3.tPk(k), W3.tr(k), 1000*W3.tTr(k)));
+end
+yl = 1.30 * max([Rp, max(abs(W3.i(:)))]);
+ylim(ax, [-yl yl]); xlim(ax, [0 Tm]);
+% Vertical guides and markers for peaks and troughs of each phase.
+for k = 1:3
+   xline(ax, 1000*W3.tPk(k), '--', 'Color', cc(k,:), 'LineWidth', 1.0, 'HandleVisibility', 'off');
+   xline(ax, 1000*W3.tTr(k), ':',  'Color', cc(k,:), 'LineWidth', 1.0, 'HandleVisibility', 'off');
+   plot(ax, 1000*W3.tPk(k), W3.pk(k), 'v', 'MarkerSize', 8, 'Color', cc(k,:), 'MarkerFaceColor', cc(k,:), 'HandleVisibility', 'off');
+   plot(ax, 1000*W3.tTr(k), W3.tr(k), '^', 'MarkerSize', 8, 'Color', cc(k,:), 'MarkerFaceColor', cc(k,:), 'HandleVisibility', 'off');
+   text(ax, 1000*W3.tPk(k), W3.pk(k), sprintf('%dp', k), 'Color', cc(k,:), 'FontWeight', 'bold', ...
+       'VerticalAlignment', 'bottom', 'HorizontalAlignment', 'center', 'FontSize', 9);
+   text(ax, 1000*W3.tTr(k), W3.tr(k), sprintf('%dt', k), 'Color', cc(k,:), 'FontWeight', 'bold', ...
+       'VerticalAlignment', 'top', 'HorizontalAlignment', 'center', 'FontSize', 9);
+end
+hx = gobjects(0);
+nX = numel(W3.xsT);
+if nX > 0
+   hx = plot(ax, 1000*W3.xsT, W3.xsI, 'o', 'MarkerSize', 6, 'MarkerFaceColor', [0.95 0.55 0], ...
+       'MarkerEdgeColor', 'k', 'DisplayName', sprintf('phase intersections x1-x%d (left to right)', nX));
+   % Number the intersections x1, x2, ... from left to right.
+   for j = 1:nX                                   % number them left to right
+       off = 0.06*yl * (1 - 2*mod(j, 2));         % alternate above / below
+       text(ax, 1000*W3.xsT(j), W3.xsI(j) + off, sprintf('x%d', j), 'FontSize', 7, 'FontWeight', 'bold', ...
+           'Color', [0.75 0.35 0], 'HorizontalAlignment', 'center');
+   end
+end
+xlabel(ax, sprintf('Time (ms), t = 0 at V_A rising zero crossing; %g Hz = 1 cycle = %.4f ms', CFG.fSys, Tm));
+ylabel(ax, 'Phase current, i(t) (A)');
+legend(ax, [h hx], 'Location', 'northeastoutside', 'FontSize', 8);
+pdfTimingTable(axL, W3, CFG);
+end
+function bad = badPhaseIdx(DX, CFG)
+% Indices of the bad phases: recorded label, else detected, else all three.
+P = CFG.phaseNames;
+if isfield(CFG, 'mode') && ~CFG.mode.isFault, bad = 1:3; return; end   % modes 1-4: no fault
+src = '';
+if DX.rec.found && ~isempty(DX.rec.phases) && ~strcmp(DX.rec.phases, '-'), src = DX.rec.phases;
+elseif all(ismember(DX.phases, 'ABC')), src = DX.phases; end
+bad = find(ismember([P{:}], src));
+if isempty(bad), bad = 1:3; end
+end
+function figs = makePDFFigures(T, REF, BM, DX, CFG, ttl, badLine, H)
+% Figures 8-11: one cycle per phase, form factor, three-phase timing and the
+% metrics summary.
+P = CFG.phaseNames;  recPh = DX.rec.phases;
+bad = badPhaseIdx(DX, CFG);  nb = numel(bad);
+% One-cycle metrics of every phase.
+for k = 1:3, Ms(k) = pdfMetrics(T, BM, REF, k, CFG); end
+W3 = pdfThreePhase(T, CFG);
+figs = gobjects(0);
+figs(end+1) = figure('Name', sprintf('Fig 22 One-cycle peak & slope deviation - %s', T.label), ...
+   'Color', 'w', 'Position', [30 60 1650 700]);
+tl = tiledlayout(1, 3, 'TileSpacing', 'compact', 'Padding', 'compact');
+% Figure 8: one panel per phase.
+for k = 1:3, pdfPanel1(nexttile(tl), Ms(k), CFG, k, recPh, k == 2); end
+figs(end+1) = plotFormFactor(T, REF, BM, DX, CFG, ttl, badLine, Ms);
+figs(end+1) = figure('Name', sprintf('Fig 23 Three-phase peaks, troughs and intersections - %s', T.label), ...
+   'Color', 'w', 'Position', [40 40 1400 900]);
+tl = tiledlayout(3, 1, 'TileSpacing', 'compact', 'Padding', 'compact');
+pdfPanel2(nexttile(tl, 1, [2 1]), nexttile(tl, 3), W3, CFG);
+printPDFReport(T, Ms, W3, bad, CFG);
+figs(end+1) = plotMetricsSummary(T, REF, BM, DX, H, Ms, bad, CFG, W3);
+end
+function printPDFReport(T, Ms, W3, bad, CFG)
+% Command-window timing report: peaks, troughs and each delta-t with its
+% calculation (intersection times are in the figure 10 table).
+P = CFG.phaseNames;
+fprintf('\n  ONE-CYCLE TIMING REPORT (figure 10) - %s\n', T.label);
+nm = {'12','13','23'};
+fprintf('  Three-phase timing (%s):\n', W3.angleSrc);
+% Peak and trough of each phase.
+for k = 1:3
+   fprintf('     %d (I%s): peak %.4f A @ %.3f ms, trough %.4f A @ %.3f ms\n', k, P{k}, W3.pk(k), 1000*W3.tPk(k), W3.tr(k), 1000*W3.tTr(k));
+end
+Tm = 1000 / CFG.fSys;
+ev = {'p', 'peak'; 't', 'trough'};
+% Peaks first, then troughs.
+for e = 1:2
+   if e == 1, tt = 1000*W3.tPk; dd = 1000*W3.dtPk; else, tt = 1000*W3.tTr; dd = 1000*W3.dtTr; end
+   % Each phase pair with its delta-t calculation.
+   for q = 1:3
+       a = W3.pairs(q,1); b = W3.pairs(q,2);  sx = ev{e,1};
+       if tt(b) >= tt(a)
+           fprintf('     dt_%s%s = t%d%s - t%d%s = %.3f - %.3f = %.3f ms', nm{q}, sx, b, sx, a, sx, tt(b), tt(a), dd(q));
+       else
+           fprintf('     dt_%s%s = t%d%s - t%d%s + T = %.3f - %.3f + %.3f = %.3f ms', nm{q}, sx, b, sx, a, sx, tt(b), tt(a), Tm, dd(q));
+       end
+       fprintf('   (ideal %.3f ms, deviation %+.3f ms)\n', 1000*W3.ideal(q), dd(q) - 1000*W3.ideal(q));
+   end
+end
+end
+function pdfTimingTable(axL, W3, CFG)
+% Tables in figure 10: delta-t between phase peaks/troughs (with calculation)
+% and the time of every phase intersection, left to right.
+cla(axL); axis(axL, 'off');
+Tm = 1000 / CFG.fSys;  D = char(916);          % capital delta
+nm = {'12','13','23'};
+L = {sprintf('Time difference between phase peaks (p) and troughs (t)   [T = %.3f ms]', Tm), ...
+    sprintf('%-6s %-34s %9s %9s %9s', [D 't'], 'calculation (ms)', 'value ms', 'ideal ms', 'dev ms'), ...
+    repmat('-', 1, 71)};
+% Peaks first, then troughs.
+for typ = 1:2
+   % One table row per phase pair with the delta-t calculation.
+   for q = 1:3
+       a = W3.pairs(q,1); b = W3.pairs(q,2);
+       if typ == 1, ta = 1000*W3.tPk(a); tb = 1000*W3.tPk(b); d = 1000*W3.dtPk(q); s = 'p';
+       else,        ta = 1000*W3.tTr(a); tb = 1000*W3.tTr(b); d = 1000*W3.dtTr(q); s = 't'; end
+       ideal = 1000*W3.ideal(q);
+       if tb >= ta
+           calc = sprintf('t%d%s - t%d%s = %.3f - %.3f', b, s, a, s, tb, ta);
+       else
+           calc = sprintf('t%d%s - t%d%s + T = %.3f - %.3f + T', b, s, a, s, tb, ta);
+       end
+       L{end+1} = sprintf('%-6s %-34s %9.3f %9.3f %+9.3f', [D 't' nm{q} s], calc, d, ideal, d - ideal);
+   end
+end
+text(axL, 0, 1, L, 'Units', 'normalized', 'VerticalAlignment', 'top', 'FontSize', 8, ...
+   'FontName', get(groot, 'FixedWidthFontName'), 'Interpreter', 'none');
+nX = numel(W3.xsT);
+hdr = sprintf('%-4s %8s %-4s %8s', 'x', 't (ms)', 'pair', 'i (A)');
+text(axL, 0.60, 1, sprintf('Phase intersections, left to right (%d)', nX), 'Units', 'normalized', ...
+   'VerticalAlignment', 'top', 'FontSize', 8, 'FontWeight', 'bold');
+per = 8;  nCol = max(1, ceil(nX / per));  colW = 0.40 / nCol;
+% Intersection table split into columns of 8 rows.
+for c = 1:nCol
+   C = {hdr, repmat('-', 1, numel(hdr))};
+   % Rows of this column.
+   for j = (c-1)*per + 1 : min(c*per, nX)
+       C{end+1} = sprintf('%-4s %8.3f %-4s %+8.3f', sprintf('x%d', j), 1000*W3.xsT(j), W3.xsPair{j}, W3.xsI(j));
+   end
+   text(axL, 0.60 + (c-1)*colW, 0.86, C, 'Units', 'normalized', 'VerticalAlignment', 'top', ...
+       'FontSize', min(8, 8*2/nCol + 2), 'FontName', get(groot, 'FixedWidthFontName'), 'Interpreter', 'none');
+end
+end
+function L = metricsSummary(T, REF, BM, DX, H, Ms, bad, CFG, W3)
+% Text lines of the metrics summary: fault / bad phase, HIF, VFD and THD,
+% one-cycle boxes, form-factor metrics, worst-case crest factor and THD,
+% sequence components, impedance matrices, power and fault distance.
+% (W3 is accepted for compatibility but no longer used.)
+P = CFG.phaseNames;  badTxt = strjoin(P(bad), ', ');
+FFs = pi/(2*sqrt(2));
+L = {};
+L{end+1} = sprintf('FILE: %s', T.label);
+L{end+1} = '';
+L{end+1} = '== FAULT / BAD PHASE ==';
+L{end+1} = sprintf('Detected fault       : %s (%s), phase %s, confidence %s', DX.type, DX.typeLong, DX.phases, DX.conf);
+if DX.rec.found
+   rp = DX.rec.phases; if isempty(rp), rp = 'not recorded'; end
+   L{end+1} = sprintf('Recorded fault       : %s, bad phase %s (type %s, phase %s)', DX.rec.type, rp, ...
+       matchWord(DX.typeMatch), matchWord(DX.phaseMatch));
+end
+L{end+1} = sprintf('Bad phase(s) used    : %s', badTxt);
+L{end+1} = sprintf('Fault detected       : %s', DX.det.detected);
+L{end+1} = '';
+L{end+1} = '== HIGH-IMPEDANCE FAULT ==';
+L{end+1} = sprintf('HIF present          : %s', yn(DX.HIF));
+L{end+1} = sprintf('HIF screen           : %s', DX.det.hif);
+L{end+1} = sprintf('Type method          : %s', DX.hfPath);
+L{end+1} = sprintf('Phase method         : %s', DX.phasePath);
+L{end+1} = sprintf('Sym.-comp. evidence  : %s', DX.det.why);
+L{end+1} = '';
+L{end+1} = '== VFD / HARMONICS ==';
+L{end+1} = sprintf('VFD present          : %s (VFD-baseline signature)', yn(H.vfdSig));
+L{end+1} = sprintf('Harmonics present    : %s - %s', yn(H.present), H.loadType);
+thd = T.m.THD;  oth = setdiff(1:3, bad);
+L{end+1} = sprintf('THD_I A / B / C      : %.1f / %.1f / %.1f %%  (min-THD estimate)', thd);
+if ~isempty(oth)
+   L{end+1} = sprintf('THD bad vs others    : bad %s mean %.1f %%  vs  %s mean %.1f %%  (%+.1f points)', ...
+       badTxt, mean(thd(bad)), strjoin(P(oth), ', '), mean(thd(oth)), mean(thd(bad)) - mean(thd(oth)));
+else
+   L{end+1} = sprintf('THD bad vs others    : all phases bad, mean %.1f %%', mean(thd));
+end
+L{end+1} = '';
+L{end+1} = '== ONE-CYCLE BOXES: bad phase vs pure 60 Hz sine ==';
+nb = numel(bad);  rowF = ['  %-28s' repmat('%14s', 1, nb)];
+hdrC = cellfun(@(x) ['Phase ' x], P(bad), 'UniformOutput', false);
+L{end+1} = sprintf(rowF, '', hdrC{:});
+L{end+1} = ['  ' repmat('-', 1, 28 + 14*nb)];
+row = @(name, f, v) fmtRow(name, f, v);
+Ob = [Ms(bad).orange];  Mb = Ms(bad);
+ffG = zeros(1, nb); ffGs = ffG; ffO = ffG; ffOs = ffG;
+% Local form factor inside the green and orange boxes of each bad phase.
+for j = 1:nb
+   [ffG(j), ffGs(j)] = localFF(Mb(j), Mb(j).greenT);
+   [ffO(j), ffOs(j)] = localFF(Mb(j), Ob(j).tCross);
+end
+cr = reshape([Ob.tCross], 2, []);
+L{end+1} = 'ORANGE box (peak)';
+L{end+1} = row('I_pk test (A)',              '%14.4f', [Ob.Ipk]);
+L{end+1} = row('I_pk pure sine (A)',         '%14.4f', [Ob.IpkS]);
+L{end+1} = row('I_pk vs sine (%)',           '%+14.1f', [Ob.dIpkPct]);
+L{end+1} = row('I_pk rated (A)',             '%14.4f', [Mb.IpkRated]);
+L{end+1} = row('1st crossing (ms)',          '%14.3f', cr(1,:));
+L{end+1} = row('2nd crossing (ms)',          '%14.3f', cr(2,:));
+L{end+1} = row('duration (ms)',              '%14.3f', [Ob.dt]);
+L{end+1} = row('height (A)',                 '%14.4f', [Ob.height]);
+L{end+1} = 'GREEN box (slope)';
+L{end+1} = row('slope test (A/ms)',          '%14.3f', [Mb.slopeT]);
+L{end+1} = row('slope pure sine (A/ms)',     '%14.3f', [Mb.slopeS]);
+L{end+1} = row('slope vs sine (%)',          '%+14.1f', [Mb.slopePct]);
+L{end+1} = row('duration (ms)',              '%14.3f', [Mb.greenDt]);
+L{end+1} = sprintf('FORM FACTOR (pure sine whole cycle = %.4f)', FFs);
+L{end+1} = row('whole cycle, test (meas.)',  '%14.4f', [Mb.FFt]);
+L{end+1} = row('whole cycle vs sine (%)',    '%+14.1f', [Mb.dFFpct]);
+L{end+1} = row('in green box, test',         '%14.4f', ffG);
+L{end+1} = row('in green box, sine',         '%14.4f', ffGs);
+L{end+1} = row('in orange box, test',        '%14.4f', ffO);
+L{end+1} = row('in orange box, sine',        '%14.4f', ffOs);
+L{end+1} = '';
+L{end+1} = sprintf('== FORM-FACTOR METRICS: bad phase vs pure 60 Hz sine (FF = %.4f) ==', FFs);
+L{end+1} = sprintf(rowF, '', hdrC{:});
+L{end+1} = ['  ' repmat('-', 1, 28 + 14*nb)];
+FM = arrayfun(@(k) ffMetrics(T, REF, BM, k, CFG), bad);
+L{end+1} = row('FF test (measured)',         '%14.4f', [FM.FFt]);
+L{end+1} = row('difference vs sine',         '%+14.4f', [FM.dFF]);
+L{end+1} = row('difference vs sine (%)',     '%+14.2f', [FM.pct]);
+L{end+1} = row('ratio FF / FF_sine',         '%14.4f', [FM.ratio]);
+L{end+1} = row('I_avg test (A)',             '%14.3f', [FM.IavgT]);
+L{end+1} = row('I_avg sine, same I_rms (A)', '%14.3f', [FM.IavgS]);
+L{end+1} = row('I_avg gap (A)',              '%+14.3f', [FM.gap]);
+L{end+1} = row('I_avg gap (%)',              '%+14.1f', [FM.gapPct]);
+L{end+1} = row('FF per window: mean',        '%14.4f', [FM.mean]);
+L{end+1} = row('FF per window: std',         '%14.4f', [FM.std]);
+L{end+1} = row('FF per window: min',         '%14.4f', [FM.min]);
+L{end+1} = row('FF per window: max',         '%14.4f', [FM.max]);
+L{end+1} = row(sprintf('windows outside +/-%.0f%% (%%)', 100*CFG.pdf.ffTol), '%14.1f', [FM.out]);
+L{end+1} = row('z = (mean - sine) / std',    '%+14.1f', [FM.z]);
+L{end+1} = row('vs motor + transformer (%)', '%+14.2f', [FM.vsM]);
+L{end+1} = row('vs no-load (%)',             '%+14.2f', [FM.vs0]);
+L{end+1} = sprintf(rowF, 'shape vs sine', FM.shape);
+L{end+1} = '';
+L{end+1} = '== WORST CASE: crest factor and THD (all phases, every 50 ms window) ==';
+rowW = ['  %-28s' repmat('%12s', 1, 3)];
+tag = P;  for k = bad, tag{k} = [P{k} ' (bad)']; end
+L{end+1} = sprintf(rowW, '', tag{:});
+L{end+1} = ['  ' repmat('-', 1, 64)];
+cfMed = T.m.ICF;  cfMax = zeros(1,3);  tMax = cfMax;  thdW = cfMax;
+% Worst crest factor of each phase and the THD of that window.
+for k = 1:3
+   [cfMax(k), iw] = max(T.ICF(:,k));  tMax(k) = T.t(iw) - T.t(1);
+   Ww = rebuildWaveform(T.Iac(iw,k), T.Idc(iw,k), T.ICF(iw,k), T.IFF(iw,k), 0, CFG);
+   thdW(k) = Ww.THD;                                   % THD of the worst-crest window
+end
+rw = @(name, f, v) fmtRow(name, f, v);
+L{end+1} = rw('crest factor, median',        '%12.3f', cfMed);
+L{end+1} = rw('crest factor, worst',         '%12.3f', cfMax);
+L{end+1} = rw('  at t (s)',                  '%12.2f', tMax);
+L{end+1} = rw('  vs sine 1.414 (%)',         '%+12.1f', 100*(cfMax/sqrt(2) - 1));
+L{end+1} = rw('THD_I typical (%)',           '%12.1f', T.m.THD);
+L{end+1} = rw('THD_I worst window (%)',      '%12.1f', thdW);
+[cw, kc] = max(cfMax);  [tw, kt] = max(thdW);
+L{end+1} = sprintf('  Worst crest factor %.3f on phase %s (t = %.2f s); worst THD %.1f %% on phase %s', ...
+   cw, P{kc}, tMax(kc), tw, P{kt});
+L{end+1} = '  (THD = minimum-THD estimate from crest and form factor; worst window = highest crest factor)';
+L{end+1} = '';
+L{end+1} = '== SYMMETRICAL COMPONENTS (phasor mean) ==';
+S = T.m.seq;
+L{end+1} = sprintf('I0 = %.4f A @ %7.2f deg   I1 = %.4f A @ %7.2f deg   I2 = %.4f A @ %7.2f deg', ...
+   abs(S(1)), rad2deg(angle(S(1))), abs(S(2)), rad2deg(angle(S(2))), abs(S(3)), rad2deg(angle(S(3))));
+L{end+1} = sprintf('I2/I1 = %.2f %% (healthy %.2f, alarm %.2f)   I0/I1 = %.2f %% (healthy %.2f, alarm %.2f)', ...
+   DX.det.r2, DX.det.b2, DX.det.a2, DX.det.r0, DX.det.b0, DX.det.a0);
+L{end+1} = sprintf('Fault change dI0 / dI1 / dI2 = %.4f / %.4f / %.4f A', abs(DX.dSeq));
+L{end+1} = '';
+L{end+1} = '== IMPEDANCE MATRIX (Z = V / I per phase, ohm) ==';
+Zp = T.m.Vph ./ T.m.Iph;  Zabc = diag(Zp);
+a = exp(1i*2*pi/3);  As = [1 1 1; 1 a^2 a; 1 a a^2];
+Z012 = As \ Zabc * As;
+L{end+1} = 'Zabc (diagonal: no mutual terms in a 1P2W1M log):';
+% Rows of Zabc.
+for r = 1:3
+   L{end+1} = sprintf('  %s  %s  %s', zstr(Zabc(r,1)), zstr(Zabc(r,2)), zstr(Zabc(r,3)));
+end
+L{end+1} = 'Z012 = A^-1 Zabc A (rows/cols 0,1,2):';
+% Rows of Z012.
+for r = 1:3
+   L{end+1} = sprintf('  %s  %s  %s', zstr(Z012(r,1)), zstr(Z012(r,2)), zstr(Z012(r,3)));
+end
+L{end+1} = sprintf('Fault-loop Z (from dI) = %.2f %+.2fj ohm', real(DX.Zf), imag(DX.Zf));
+L{end+1} = '';
+L{end+1} = '== POWER ==';
+L{end+1} = sprintf('S A/B/C = %.2f / %.2f / %.2f VA   total %.2f VA', T.m.S, T.m.Stot);
+L{end+1} = sprintf('P A/B/C = %.2f / %.2f / %.2f W    total %.2f W', T.m.P, T.m.Ptot);
+L{end+1} = sprintf('Q A/B/C = %.2f / %.2f / %.2f VAR  total %.2f VAR', T.m.Q, T.m.Qtot);
+L{end+1} = sprintf('PF A/B/C = %.3f / %.3f / %.3f    total %.3f', T.m.PF, T.m.PFtot);
+L{end+1} = '';
+L{end+1} = '== FAULT DISTANCE ==';
+W = CFG.wire;
+Rl = W.ohmPerFt * W.lengthFt;
+L{end+1} = sprintf('Lead: %s, %.4f ohm/ft; lengths used %s ft -> %.1f ft chosen', W.desc, W.ohmPerFt, W.lengthsUsed, W.lengthFt);
+L{end+1} = sprintf('Fault distance (lead length) = %.1f ft = %.3f m;  R_lead = %.4f ohm one way, %.4f ohm out and back', ...
+   W.lengthFt, 0.3048*W.lengthFt, Rl, 2*Rl);
+if isfinite(DX.Zf)
+   eqFt = abs(real(DX.Zf)) / W.ohmPerFt;
+   L{end+1} = sprintf('Impedance check: fault-loop R = %.2f ohm = %.0f ft of this wire -> the fault/load', abs(real(DX.Zf)), eqFt);
+   L{end+1} = sprintf('   impedance dominates (lead = %.3f %% of it), so the log cannot resolve the lead length itself.', ...
+       100*2*Rl/max(abs(real(DX.Zf)), eps));
+end
+end
+function printSummaryConsole(T, L)
+% Prints the metrics summary in the command window. The fault-distance
+% section is left out here; it stays in the figure.
+fprintf('\n  METRICS SUMMARY - %s\n', T.label);
+skip = false;
+% Walk the summary; skip the fault-distance section.
+for j = 1:numel(L)                             % walk the summary line by line
+   if startsWith(L{j}, '==')                  % a section header decides whether to skip it
+       skip = startsWith(L{j}, '== FAULT DISTANCE');
+   end
+   if ~skip, fprintf('     %s\n', L{j}); end
+end
+end
+function s = fmtRow(name, f, v)
+% One table row: a 28-character label followed by one column per value.
+s = sprintf('  %-28s', name);
+% Append each value with its column format.
+for x = v(:).', s = [s sprintf(f, x)]; end
+end
+function [ff, ffs] = localFF(M, tWin)
+% Form factor of the test waveform and the pure sine inside a time window (ms).
+ff = NaN; ffs = NaN;
+if any(~isfinite(tWin)) || diff(tWin) <= 0, return; end
+sel = 1000*M.t >= tWin(1) & 1000*M.t <= tWin(2);
+if nnz(sel) < 3, return; end
+x = M.it(sel);  s = M.is(sel);
+ff  = sqrt(mean(x.^2)) / mean(abs(x));
+ffs = sqrt(mean(s.^2)) / mean(abs(s));
+end
+function s = zstr(z)
+% Complex impedance as 'R +Xj' text.
+if abs(z) < 1e-12, s = sprintf('%22s', '0'); else, s = sprintf('%9.2f %+9.2fj', real(z), imag(z)); end
+end
+function fig = plotMetricsSummary(T, REF, BM, DX, H, Ms, bad, CFG, W3)
+% Figure 11: the metrics summary in two text columns (also printed).
+L = metricsSummary(T, REF, BM, DX, H, Ms, bad, CFG, W3);
+W = {};
+% Wrap lines longer than 100 characters.
+for j = 1:numel(L)                               % wrap long lines
+   if numel(L{j}) <= 100, W{end+1} = L{j}; continue; end
+   p = textwrapSimple(L{j}, 100);
+   W = [W, p(1), cellfun(@(x) ['      ' x], p(2:end), 'UniformOutput', false)];
+end
+fig = figure('Name', sprintf('Fig 24 Metrics summary - %s', T.label), 'Color', 'w', 'Position', [20 20 1800 980]);
+tl = tiledlayout(fig, 1, 2, 'TileSpacing', 'compact', 'Padding', 'compact');
+half = ceil(numel(W)/2);
+hdrIdx = find(startsWith(W, '=='));
+[~, j] = min(abs(hdrIdx - half));  if ~isempty(j), half = hdrIdx(j) - 1; end
+parts = {W(1:half), W(half+1:end)};
+% Two text columns.
+for c = 1:2
+   ax = nexttile(tl); axis(ax, 'off');
+   text(ax, 0, 1, parts{c}, 'Units', 'normalized', 'VerticalAlignment', 'top', 'FontSize', 8, ...
+       'FontName', get(groot, 'FixedWidthFontName'), 'Interpreter', 'none');
+end
+printSummaryConsole(T, L);
+end
+function B = crossBox(t, y, s, Tc, CFG)
+% Orange box: where waveform y crosses the sine s on either side of its peak;
+% width = time deviation, height = crossing current up to the peak.
+d   = y - s;
+win = t > 0.02*Tc & t < 0.48*Tc;               % skip the common zero crossings
+[B.Ipk, ix] = max(y .* (t <= Tc/2));  B.tPk = t(ix);
+B.IpkS = max(s);
+idx = find(win(1:end-1) & win(2:end) & d(1:end-1).*d(2:end) < 0);
+tc  = t(idx) - d(idx) .* (t(idx+1) - t(idx)) ./ (d(idx+1) - d(idx));
+bef = tc(tc < B.tPk);  aft = tc(tc > B.tPk);
+B.found = ~isempty(bef) && ~isempty(aft);
+if B.found
+   t1 = bef(end);  t2 = aft(1);
+else
+   pkw = t >= Tc/8 & t <= 3*Tc/8 & abs(d) > CFG.pdf.devTol * B.IpkS;
+   if any(pkw), tt = t(pkw); t1 = tt(1); t2 = tt(end); else, t1 = B.tPk; t2 = B.tPk; end
+end
+B.tCross = 1000*[t1 t2];                       % ms
+B.iCross = interp1(t, s, [t1 t2]);             % current at the crossings
+B.dt     = 1000*(t2 - t1);                     % time deviation, ms
+B.t      = B.tCross;
+B.i      = [min(B.iCross), max(B.Ipk, B.IpkS)];
+B.height = B.i(2) - B.i(1);
+B.dIpk   = B.Ipk - B.IpkS;
+B.dIpkPct = 100 * B.dIpk / max(B.IpkS, eps);
+end
+function CFG = dlgConfig(CC)
+% Settings for the figures ported from the DLG script (only the fields used).
+   CFG = struct();
+   CFG.baseFile  = 'no_load_transformer_sequence_components.csv';
+   CFG.baseLabel = 'No-load transformer';
+   CFG.showBaseline = true;     % false -> run without the reference overlay
+   CFG.baseColor = [0.42 0.42 0.42];
+   CFG.baseLight = [0.68 0.68 0.68];
+   CFG.baseStyle = '--';
+   CFG.baseWidth = 1.1;
+   CFG.ratedAmps   = 1.5;    % machine rated operational current, A RMS
+   CFG.nCycles     = 3;      % fundamental cycles shown in the waveform figure
+   CFG.useMeasFreq = true;   % true -> use the measured line frequency
+   CFG.nomFreq     = 60;     % Hz, used when useMeasFreq is false (non-PWM records)
+   CFG.vfdOutFreq  = 50;     % Hz, VFD output fundamental (PWM-like records).
+   CFG.phaseSepDeg = 120;    % assumed voltage phase separation (see note below)
+   CFG.phaseChannels = [1 2 3];  % analyser channels that are phases A, B, C.
+   CFG.harmOrders  = [3 5 7 9 11 13 15 17];
+   CFG.harmBaseN   = 6;      % STAGED FIT: try the first N orders (h3-h13)
+   CFG.fitGrid     = 1024;   % samples/period used inside the shape fit
+   CFG.fitSeeds    = 24;     % multistart count (deterministic, seeded).
+   CFG.ptsPerCycle = 400;    % samples/period for the plotted waveforms
+   CFG.fftN        = 512;    % FFT length over one period (power of 2)
+   CFG.baseWindow = 5;       % seconds at the start of a record used as its own
+   CFG.unbalRef   = [];      % [median MAD] override, used as typed when
+   CFG.unbalRefLabel  = '';  % FILLED IN BY THE SCRIPT - text naming the source
+   CFG.pwmMode      = 'auto';   % 'auto' -> test each record; 'on' / 'off' force it
+   CFG.pwmDetectHz  = 400;      % PWM-like if any phase's median V FREQ is above this
+   CFG.pwmDetectCF  = 1.8;      % ... or any phase's median voltage crest is above this
+   CFG.pwmCurrModel = 'fit';    % PWM-like records: 'fit' keeps the CF/FF current
+   CFG.heatClip      = 50;   % colour-scale saturation for the per-record maps, +/- %
+   CFG.heatClipDelta = 25;   % colour-scale saturation for the change map, +/- points
+   CFG.thdLinear   = 5;      % %THD below this -> "near-linear"
+   CFG.thdModerate = 10;     % %THD below this -> "moderate", above -> "strong"
+   CFG.exportFigs = true;    % write publication-resolution PNGs
+   CFG.showBaseline   = true;        % no-load transformer = reference (grey)
+   CFG.ratedAmps      = CC.Irated;   % 1.4 A rated RMS ...
+   CFG.nomFreq        = CC.fSys;
+   CFG.vfdOutFreq     = CC.dlg.vfdOutFreq;
+   CFG.fitSeeds       = CC.dlg.fitSeeds;
+   CFG.exportFigs     = false;       % the classifier exports every figure itself
+end
+function s = shortName(fpath)
+% File name with extension, without the folder.
+   [~, b, e] = fileparts(fpath);
+   s = [b e];
+end
+function [hdr, D, nSent] = readPA2203A(fpath)
+% Parses a PA2203A trend CSV (variable preamble, >1e30 sentinels -> NaN).
+   raw = fileread(fpath);
+   L   = splitlines(string(raw));
+   hi = find(startsWith(strip(L), "Status,"), 1, 'first');
+   if isempty(hi)
+       error('readPA2203A:noHeader', ...
+             'Could not find the "Status,Timestamp (s),..." header row in %s', fpath);
+   end
+   hdr = strip(split(L(hi), ","));
+   nC  = numel(hdr);
+   body = L(hi+1:end);
+   body = body(strlength(strip(body)) > 0);
+   D = NaN(numel(body), nC);
+   % Parse every data row of the CSV.
+   for r = 1:numel(body)
+       parts = split(body(r), ",");
+       n = min(numel(parts), nC);
+       D(r,1:n) = str2double(parts(1:n));
+   end
+   sentinel = abs(D) > 1e30;
+   nSent    = sum(sentinel(:));
+   D(sentinel) = NaN;
+   tcol = find(contains(hdr, "Timestamp"), 1);
+   if isempty(tcol)
+       error('readPA2203A:noTime', 'No "Timestamp" column found.');
+   end
+   D = D(isfinite(D(:,tcol)), :);
+   if isempty(D)
+       error('readPA2203A:noData', 'No numeric data rows parsed from %s', fpath);
+   end
+end
+function v = gc(hdr, D, name)
+% Column by exact header name (error if missing).
+   j = find(hdr == string(name), 1);
+   if isempty(j)
+       error('gc:missing', 'Column "%s" not found in the CSV header.', name);
+   end
+   v = D(:,j);
+end
+function v = gcSoft(hdr, D, name, fallback)
+% Column by header name, or a fallback vector if missing.
+   j = find(hdr == string(name), 1);
+   if isempty(j)
+       v = fallback;
+   else
+       v = D(:,j);
+   end
+end
+function ok = hasCol(hdr, name)
+% True if the header contains the column.
+   ok = any(hdr == string(name));
+end
+function A = analyseTrendFile(fpath, CFG)
+% DLG-style analysis of one record (struct A): live channels, per-phase
+% statistics and traces, unbalance, PWM check and reconstructed waveforms.
+   [hdr, D, nSent] = readPA2203A(fpath);
+   A.name      = shortName(fpath);
+   A.setLabel  = A.name;                  % overwritten by the caller
+   A.nSentinel = nSent;
+   A.t         = gc(hdr, D, 'Timestamp (s)');
+   A.nWindows  = numel(A.t);
+   A.duration  = A.t(end) - A.t(1);
+   A.interval  = median(diff(A.t));
+   A.fsLog     = 1/A.interval;
+   live = [];
+   chList = 1:3;
+   if isfield(CFG, 'phaseChannels') && ~isempty(CFG.phaseChannels)
+       chList = CFG.phaseChannels;
+   end
+   % Detect which of CH1-CH3 are live (voltage or current present).
+   for ch = chList(:).'
+       vn = sprintf('V%d AC (VRMS)', ch);
+       cn = sprintf('I%d AC (ARMS)', ch);
+       if ~hasCol(hdr, vn) || ~hasCol(hdr, cn), continue; end
+       if median(gc(hdr,D,vn), 'omitnan') > 1.0 || ...
+          median(gc(hdr,D,cn), 'omitnan') > 0.01
+           live(end+1) = ch;
+       end
+   end
+   if isempty(live)
+       error('analyseTrendFile:noChannels', 'No live channels detected in %s', A.name);
+   end
+   A.chan    = live;
+   A.nPh     = numel(live);
+   A.label   = arrayfun(@(k) sprintf('Phase %s', char('A'+k-1)), ...
+                        1:A.nPh, 'UniformOutput', false);
+   A.labelCh = arrayfun(@(k) sprintf('Phase %s (CH%d)', char('A'+k-1), live(k)), ...
+                        1:A.nPh, 'UniformOutput', false);
+   z = zeros(A.nWindows, 1);
+   fAll = [];
+   % Per-phase medians, form/crest factors and full-record traces.
+   for k = 1:A.nPh
+       ch = live(k);
+       P(k).ch = ch;
+       P(k).Vac = median(gc(hdr,D,sprintf('V%d AC (VRMS)',ch)),     'omitnan');
+       P(k).Vdc = median(gc(hdr,D,sprintf('V%d DC (V)',ch)),        'omitnan');
+       P(k).Vrm = median(gc(hdr,D,sprintf('V%d RECT MEAN (V)',ch)), 'omitnan');
+       P(k).Vcf = median(gc(hdr,D,sprintf('V%d CREST',ch)),         'omitnan');
+       P(k).Vf  = median(gc(hdr,D,sprintf('V%d FREQ (Hz)',ch)),     'omitnan');
+       P(k).Iac = median(gc(hdr,D,sprintf('I%d AC (ARMS)',ch)),     'omitnan');
+       P(k).Idc = median(gc(hdr,D,sprintf('I%d DC (A)',ch)),        'omitnan');
+       P(k).Irm = median(gc(hdr,D,sprintf('I%d RECT MEAN (A)',ch)), 'omitnan');
+       P(k).Icf = median(gc(hdr,D,sprintf('I%d CREST',ch)),         'omitnan');
+       P(k).ang = median(gc(hdr,D,sprintf('P%d AC POWER ANGLE (DEG)',ch)), 'omitnan');
+       P(k).pf  = median(gc(hdr,D,sprintf('P%d AC POWER FACTOR',ch)),      'omitnan');
+       P(k).Vrms = hypot(P(k).Vdc, P(k).Vac);
+       P(k).Irms = hypot(P(k).Idc, P(k).Iac);
+       P(k).Vff = P(k).Vac / P(k).Vrm;       
+       P(k).Iff = P(k).Iac / P(k).Irm;      
+       P(k).trVac  = gc(hdr,D,sprintf('V%d AC (VRMS)',ch));         
+       P(k).trIac  = gc(hdr,D,sprintf('I%d AC (ARMS)',ch));         
+       P(k).trIcf  = gc(hdr,D,sprintf('I%d CREST',ch));            
+       P(k).trIrms = hypot(gc(hdr,D,sprintf('I%d DC (A)',ch)), P(k).trIac);
+       P(k).trVrms = hypot(gc(hdr,D,sprintf('V%d DC (V)',ch)), P(k).trVac);
+       P(k).trIdc  = gc(hdr,D,sprintf('I%d DC (A)',ch));             
+       P(k).trP    = gcSoft(hdr,D,sprintf('P%d AC (W)',ch),   z);    
+       P(k).trQ    = gcSoft(hdr,D,sprintf('P%d AC (VAR)',ch), z);    
+       P(k).trS    = gcSoft(hdr,D,sprintf('P%d AC (VA)',ch),  ...
+                            P(k).trVac .* P(k).trIac);               
+       P(k).trPF   = gcSoft(hdr,D,sprintf('P%d AC POWER FACTOR',ch), ...
+                            P(k).trP ./ max(P(k).trS, eps));         
+       fAll(end+1) = P(k).Vf;
+   end
+   A.Imat  = cell2mat(arrayfun(@(s) s.trIac,  P, 'UniformOutput', false));
+   A.Pmat  = cell2mat(arrayfun(@(s) s.trP,    P, 'UniformOutput', false));
+   A.Qmat  = cell2mat(arrayfun(@(s) s.trQ,    P, 'UniformOutput', false));
+   A.PFmat = cell2mat(arrayfun(@(s) s.trPF,   P, 'UniformOutput', false));
+   A.CFmat = cell2mat(arrayfun(@(s) s.trIcf,  P, 'UniformOutput', false));
+   A.DCmat = cell2mat(arrayfun(@(s) s.trIdc,  P, 'UniformOutput', false));
+   Imean    = mean(A.Imat, 2, 'omitnan');
+   A.Idev   = 100*(A.Imat ./ max(Imean, eps) - 1);   % per-phase deviation, %
+   A.unb    = 100*max(abs(A.Imat - Imean), [], 2) ./ max(Imean, eps);
+   if CFG.baseWindow > 0
+       bsel = A.t <= A.t(1) + CFG.baseWindow;
+       if nnz(bsel) < 3, bsel = true(size(A.t)); end
+   else
+       bsel = true(size(A.t));
+   end
+   A.baseN   = nnz(bsel);
+   b         = A.unb(bsel);
+   b         = b(isfinite(b));
+   A.unbMed  = median(b);
+   A.unbMAD  = median(abs(b - A.unbMed));
+   switch lower(CFG.pwmMode)
+       case 'on',  A.pwmLike = true;
+       case 'off', A.pwmLike = false;
+       otherwise
+           A.pwmLike = any([P.Vf] > CFG.pwmDetectHz) || any([P.Vcf] > CFG.pwmDetectCF);
+   end
+   A.measFreq = mean(fAll);
+   A.freq = A.measFreq;
+   if ~CFG.useMeasFreq || A.pwmLike
+       A.freq = CFG.nomFreq;
+   end
+   if A.pwmLike && isfield(CFG, 'vfdOutFreq') && ~isempty(CFG.vfdOutFreq)
+       A.freq = CFG.vfdOutFreq;    % VFD output fundamental, not the kHz reading
+   end
+   fprintf('Fitting waveform shape to measured crest/form factors');
+   T    = 1/A.freq;
+   A.t3 = linspace(0, CFG.nCycles*T, CFG.nCycles*CFG.ptsPerCycle + 1).';
+   w    = 2*pi*A.freq;
+   % Fit each phase's waveform shape and decompose it (fundamental / residual).
+   for k = 1:A.nPh
+       fprintf('.');
+       phiV = deg2rad(-(k-1)*CFG.phaseSepDeg);  % assumed A-B-C spacing
+       phiI = phiV - deg2rad(P(k).ang);         % measured displacement
+       if A.pwmLike
+           hV = zeros(1, numel(CFG.harmOrders));   % drawn as a sine at the measured RMS
+       else
+           hV = fitHarmonics(P(k).Vcf, P(k).Vff, CFG.harmOrders, CFG.fitGrid, CFG.fitSeeds, CFG.harmBaseN);
+       end
+       [P(k).v, P(k).vNom, P(k).vFlt, Vk] = buildWave( ...
+           A.t3, w, phiV, P(k).Vac, P(k).Vdc, hV, CFG.harmOrders);
+       P(k).hV    = hV;               
+       P(k).Vthd  = 100*norm(hV);     
+       if A.pwmLike
+           P(k).hV   = NaN(size(hV)); 
+           P(k).Vthd = NaN;           
+       end
+       P(k).V1rms = Vk/sqrt(2);       
+       if A.pwmLike && strcmpi(CFG.pwmCurrModel, 'sine')
+           hI = zeros(1, numel(CFG.harmOrders));
+       else
+           hI = fitHarmonics(P(k).Icf, P(k).Iff, CFG.harmOrders, CFG.fitGrid, CFG.fitSeeds, CFG.harmBaseN);
+       end
+       [P(k).i, P(k).iNom, P(k).iFlt, Kk] = buildWave( ...
+           A.t3, w, phiI, P(k).Iac, P(k).Idc, hI, CFG.harmOrders);
+       P(k).hI    = hI;               
+       P(k).Ithd  = 100*norm(hI);     
+       P(k).I1rms = Kk/sqrt(2);       
+       P(k).IfltRms  = sqrt(0.5*Kk^2*sum(hI.^2) + P(k).Idc^2);
+       P(k).pctRated = 100*P(k).Irms / CFG.ratedAmps;         
+       P(k).Dpow = P(k).Vrms * P(k).IfltRms;                  
+       P(k).specI = periodSpectrum(w, phiI, P(k).Iac, P(k).Idc, hI, ...
+                                   CFG.harmOrders, CFG.fftN, A.freq);
+       P(k).specV = periodSpectrum(w, phiV, P(k).Vac, P(k).Vdc, hV, ...
+                                   CFG.harmOrders, CFG.fftN, A.freq);
+   end
+   fprintf(' done.\n');
+   A.P = P;
+end
+function h = fitHarmonics(CFt, FFt, orders, nGrid, nSeed, nBase)
+% Staged harmonic fit: tries h3-h13 first and adds orders only if needed.
+   nH = numel(orders);
+   if nargin < 6 || isempty(nBase), nBase = nH; end
+   nBase = max(1, min(nBase, nH));
+   if ~isfinite(CFt) || ~isfinite(FFt) || CFt <= 0 || FFt <= 0
+       h = zeros(1, nH); return
+   end
+   % Staged fit: add one harmonic order at a time until the shape can be matched.
+   for n = nBase:nH
+       hn = fitHarmonicsCore(CFt, FFt, orders(1:n), nGrid, nSeed);
+       if ~isempty(hn)
+           h = [hn, zeros(1, nH - n)];
+           if n > nBase
+               fprintf(['\n   note: CF=%.3f / FF=%.4f needed orders up to h%d ' ...
+                        '(h%d-h%d could not match it)'], ...
+                        CFt, FFt, orders(n), orders(1), orders(nBase));
+           end
+           return
+       end
+   end
+   warning('fitHarmonics:noFit', ...
+       ['Could not match CF=%.4f / FF=%.5f with orders [%s]; ' ...
+        'falling back to a pure sine for this channel.'], ...
+        CFt, FFt, num2str(orders));
+   h = zeros(1, nH);
+end
+function h = fitHarmonicsCore(CFt, FFt, orders, nGrid, nSeed)
+% Minimum-norm odd-harmonic amplitudes matching a crest and form factor
+% (deterministic multistart).
+   nH = numel(orders);
+   th = (0:nGrid-1).' * (2*pi/nGrid);
+   F  = sin(th);
+   B  = sin(th * orders(:).');      % nGrid x nH
+   cfun = @(p) shapeCost(p, F, B, CFt, FFt);
+   opts = optimset('MaxIter', 3000, 'MaxFunEvals', 3000, ...
+                   'TolX', 1e-12, 'TolFun', 1e-16, 'Display', 'off');
+   rs    = RandStream('mt19937ar', 'Seed', 0);
+   seeds = [zeros(1, nH); (rand(rs, nSeed-1, nH) - 0.5)*0.60];
+   feas = zeros(0, nH);
+   nrm  = zeros(0, 1);
+   % Multistart minimisation; keep feasible solutions and pick the minimum-norm one.
+   for s = 1:size(seeds, 1)
+       p = fminsearch(@(p) 1e6*cfun(p) + sum(p.^2), seeds(s,:), opts);
+       p = fminsearch(@(p) 1e8*cfun(p) + sum(p.^2), p,          opts);
+       if cfun(p) < 1e-9
+           feas(end+1,:) = p(:).';   
+           nrm(end+1,1)  = sum(p.^2);
+       end
+   end
+   if isempty(feas)
+       h = []; return
+   end
+   [~, best] = min(nrm);
+   h = feas(best,:);
+end
+function c = shapeCost(p, F, B, CFt, FFt)
+% Relative crest/form-factor error of a candidate shape.
+   y  = F + B*p(:);
+   r  = sqrt(mean(y.^2));
+   cf = max(abs(y))/r;
+   ff = r/mean(abs(y));
+   c  = ((cf-CFt)/CFt)^2 + ((ff-FFt)/FFt)^2;
+end
+function [tot, nom, flt, K] = buildWave(t, w, phi, acRms, dc, h, orders)
+% Builds the reconstructed waveform and splits it into fundamental + residual.
+   th   = w*t + phi;
+   K    = acRms / sqrt(0.5*(1 + sum(h.^2)));   % scale so AC RMS == measured
+   nom  = K*sin(th);
+   harm = zeros(size(t));
+   % Add each fitted harmonic to the waveform.
+   for k = 1:numel(orders)
+       harm = harm + K*h(k)*sin(orders(k)*th);
+   end
+   tot = dc + nom + harm;
+   flt = tot - nom;
+end
+function S = periodSpectrum(w, phi, acRms, dc, h, orders, N, f)
+% One-period DFT of a reconstructed waveform (bins land on harmonics).
+   T = 2*pi/w;
+   t = (0:N-1).' * (T/N);
+   y = buildWave(t, w, phi, acRms, dc, h, orders);
+   Y  = fft(y);
+   nB = floor(N/2);
+   S.order  = (0:nB-1).';
+   S.amp    = 2*abs(Y(1:nB))/N;   % peak amplitude per harmonic
+   S.amp(1) = abs(Y(1))/N;        % DC is not doubled
+   S.rms    = S.amp/sqrt(2);
+   S.rms(1) = S.amp(1);
+   S.freq   = S.order * f;
+   S.pctF1  = 100*S.amp/max(S.amp(2), eps);
+end
+function kb = basePhase(B, k)
+% Maps a phase index of the test record onto the baseline record.
+   kb = min(k, B.nPh);
+end
+function tf = useBase(B)
+% True if a baseline record is available to overlay.
+   tf = ~isempty(B) && isstruct(B);
+end
+function plotStationarity(A, B, CFG, nf, lf)
+% Figure 5: Irms, current crest factor and DC current of every window, with the
+% no-load reference in grey.
+   hasB = useBase(B);
+   fig = figure('Name', sprintf('Fig %d (%d/10) Stationarity - %s', nf, lf, A.setLabel), ...
+                'Color', 'w', 'Position', [120 50 1200 880]);
+   co = lines(max(A.nPh,3));
+   pan = { 1, 'trIrms', 1,    'RMS phase current, {\itI}_{rms} (A)'
+           2, 'trIcf',  1,    'Crest factor, {\itI}_{pk}/{\itI}_{rms}'
+           3, 'trIdc',  1000, 'DC current, {\itI}_{dc} (mA)' };
+   % Three panels: Irms, crest factor, DC current.
+   for p = 1:3
+       subplot(3,1,p); hold on; grid on; box on;
+       fld = pan{p,2};  sc = pan{p,3};
+       hLg = gobjects(0); tLg = {};
+       if hasB
+           % No-load reference trace of each phase (grey).
+           for k = 1:A.nPh
+               kb = basePhase(B, k);
+               hb = plot(B.t, sc*B.P(kb).(fld), CFG.baseStyle, ...
+                         'LineWidth', CFG.baseWidth, 'Color', CFG.baseColor);
+               if k == 1
+                   hLg(end+1) = hb;
+                   bv = mean(cell2mat(arrayfun(@(q) mean(sc*B.P(q).(fld), 'omitnan'), ...
+                                               1:B.nPh, 'UniformOutput', false)));
+                   tLg{end+1} = sprintf('%s, all phases (mean %.4g)', CFG.baseLabel, bv);
+               end
+           end
+       end
+       % Test trace of each phase.
+       for k = 1:A.nPh
+           h = plot(A.t, sc*A.P(k).(fld), 'LineWidth', 1.5, 'Color', co(k,:));
+           hLg(end+1) = h;
+           switch p
+               case 1
+                   tLg{end+1} = sprintf('%s (mean %.3f A)', A.label{k}, ...
+                                        mean(A.P(k).trIrms, 'omitnan'));
+               case 2
+                   tLg{end+1} = sprintf('%s (mean %.4f)', A.label{k}, ...
+                                        mean(A.P(k).trIcf, 'omitnan'));
+               case 3
+                   tLg{end+1} = sprintf('%s (mean %+.2f mA, %.3f%% of {\\itI}_{rms})', ...
+                                        A.label{k}, 1000*mean(A.P(k).trIdc, 'omitnan'), ...
+                                        100*mean(A.P(k).trIdc, 'omitnan')/A.P(k).Irms);
+           end
+       end
+       switch p
+           case 1
+               h = plot([A.t(1) A.t(end)], CFG.ratedAmps*[1 1], '--', ...
+                        'Color', [0.85 0.1 0.1], 'LineWidth', 1.7);
+               hLg(end+1) = h;
+               tLg{end+1} = sprintf('Rated RMS, %.2f A', CFG.ratedAmps);
+               title(sprintf(['(a) RMS phase current per %.0f ms measurement window, ' ...
+                              'referred to the machine rating'], A.interval*1000));
+               yTop = max(CFG.ratedAmps, max(cellfun(@max, {A.P.trIrms})));
+               if hasB, yTop = max(yTop, max(cellfun(@max, {B.P.trIrms}))); end
+               ylim([0 yTop*1.15]);
+           case 2
+               h = plot([A.t(1) A.t(end)], sqrt(2)*[1 1], 'k--', 'LineWidth', 1.6);
+               hLg(end+1) = h;
+               tLg{end+1} = 'Pure sinusoid, 1.41421';
+               title(['(b) Current crest factor - a direct instrument measurement, ' ...
+                      'independent of the waveform reconstruction']);
+           case 3
+               plot([A.t(1) A.t(end)], [0 0], 'k--', 'LineWidth', 1.2, ...
+                    'HandleVisibility', 'off');
+               title(['(c) Measured DC current - a sustained DC offset drives the core ' ...
+                      'towards one-sided saturation and biases the magnetising current']);
+       end
+       xlabel('Elapsed time, {\itt} (s)');
+       ylabel(pan{p,4});
+       legend(hLg, tLg, 'Location', 'eastoutside', 'FontSize', 8, 'Interpreter', 'tex');
+       xlim([A.t(1) A.t(end)]);
+   end
+end
+function plotDeviationMap(A, B, CFG, nf, lf)
+% Figure 6: heat map of each phase's deviation from the three-phase mean
+% (test, no-load, change).
+   qty = {'I_{rms}', 'P', 'N', 'Power factor', 'Crest factor'};
+   dev = @(X) median(100*(X ./ max(mean(X, 2, 'omitnan'), eps) - 1), 1, 'omitnan');
+   Hm  = [dev(A.Imat); dev(A.Pmat); dev(A.Qmat); dev(A.PFmat); dev(A.CFmat)];
+   hasB = useBase(B);
+   if hasB
+       HmB = [dev(B.Imat); dev(B.Pmat); dev(B.Qmat); dev(B.PFmat); dev(B.CFmat)];
+       nCommon = min(size(Hm,2), size(HmB,2));
+       Hd  = Hm(:,1:nCommon) - HmB(:,1:nCommon);
+       nP  = 3;
+       pos = [200 120 1450 560];
+   else
+       nP  = 1;
+       pos = [200 120 860 620];
+   end
+   fig = figure('Name', sprintf('Fig %d (%d/10) Deviation map - %s', nf, lf, A.setLabel), ...
+                'Color', 'w', 'Position', pos);
+   maps = { Hm,  A.label,  CFG.heatClip,      sprintf('(a) %s', A.setLabel), ...
+            'Median deviation from the three-phase average (%)' };
+   if hasB
+       maps(2,:) = { HmB, B.label, CFG.heatClip, sprintf('(b) %s', CFG.baseLabel), ...
+                     'Median deviation from the three-phase average (%)' };
+       maps(3,:) = { Hd,  A.label(1:nCommon), CFG.heatClipDelta, ...
+                     '(c) Change: this record minus baseline', ...
+                     'Change in deviation (percentage points)' };
+   end
+   % One heat map per record (test, no-load, change).
+   for p = 1:nP
+       ax = subplot(1, nP, p);
+       M   = maps{p,1};
+       lab = maps{p,2};
+       clip = maps{p,3};
+       imagesc(ax, M);
+       caxis(ax, clip*[-1 1]);
+       colormap(ax, divergingMap(256));
+       cb = colorbar('peer', ax);
+       try
+           cb.Label.String = maps{p,5};
+       catch
+           ylabel(cb, maps{p,5});
+       end
+       set(ax, 'XTick', 1:size(M,2), 'XTickLabel', lab, ...
+               'YTick', 1:numel(qty), 'YTickLabel', qty, ...
+               'TickLabelInterpreter', 'tex', 'FontSize', 9);
+       xlabel(ax, 'Measured phase');
+       if p == 1, ylabel(ax, 'Quantity'); end
+       title(ax, maps{p,4}, 'Interpreter', 'none', 'FontSize', 9);
+       % Write the value into every cell of the heat map.
+       for r = 1:size(M,1)
+           % Each phase column.
+           for c = 1:size(M,2)
+               shade = 'k';
+               if abs(M(r,c)) > 0.62*clip, shade = 'w'; end
+               if p == 3
+                   txt = sprintf('%+.1f', M(r,c));
+               else
+                   txt = sprintf('%+.1f %%', M(r,c));
+               end
+               text(ax, c, r, txt, 'HorizontalAlignment', 'center', ...
+                    'FontSize', 10, 'FontWeight', 'bold', 'Color', shade);
+           end
+       end
+       box(ax, 'on');
+   end
+   if hasB
+       cap = sprintf(['Median percentage deviation of each phase from the three-phase ' ...
+           'average, by quantity: (a) this record, (b) the no-load baseline, ' ...
+           '(c) the change between them in percentage points. Colour saturates at ' ...
+           '\\pm%g%% in (a) and (b) and \\pm%g points in (c). {\\itN} is non-active ' ...
+           'power, not fundamental reactive power. Panel (c) is the screening panel: ' ...
+           'the machine''s standing asymmetry subtracts out of it. Source: %s'], ...
+           CFG.heatClip, CFG.heatClipDelta, A.name);
+   else
+       cap = sprintf(['Median percentage deviation of each phase from the three-phase ' ...
+           'average, by quantity. Colour saturates at \\pm%g%%. {\\itN} is non-active ' ...
+           'power, not fundamental reactive power. Source: %s'], CFG.heatClip, A.name);
+   end
+end
+function cmap = divergingMap(n)
+% Blue-white-red colour map for the deviation heat map.
+   m = floor(n/2);
+   lowR = linspace(0.13, 1, m).'; lowG = linspace(0.30, 1, m).';
+   lowB = linspace(0.55, 1, m).';
+   hiR  = linspace(1, 0.70, n-m).'; hiG = linspace(1, 0.13, n-m).';
+   hiB  = linspace(1, 0.15, n-m).';
+   cmap = [lowR lowG lowB; hiR hiG hiB];
+end
+function plotComparison(A, B, CFG, nf, lf)
+% Figure 7: Irms and current THD per phase vs the no-load transformer, with the
+% THD value printed on every bar.
+   if ~useBase(B)
+       fig = figure('Name', sprintf('Fig %d (%d/10) Comparison - %s', nf, lf, A.setLabel), ...
+                    'Color', 'w', 'Position', [140 100 900 420]);
+       axes('Parent', fig, 'Visible', 'off');
+       text(0.5, 0.5, {'No baseline record was loaded,', ...
+                       'so there is nothing to compare this record against.', ...
+                       'Set CFG.baseFile and CFG.showBaseline to enable this figure.'}, ...
+            'HorizontalAlignment', 'center', 'FontSize', 11);
+       return
+   end
+   fig = figure('Name', sprintf('Fig %d (%d/10) Comparison - %s', nf, lf, A.setLabel), ...
+                'Color', 'w', 'Position', [140 100 1280 540]);
+   n = min(A.nPh, B.nPh);
+   subplot(1,2,1); hold on; grid on; box on;
+   hb = bar([[A.P(1:n).Irms].', [B.P(1:n).Irms].']);
+   try
+       set(hb(1), 'FaceColor', [0.20 0.45 0.80]);
+       set(hb(2), 'FaceColor', CFG.baseLight);
+   catch
+   end
+   plot([0.5 n+0.5], CFG.ratedAmps*[1 1], '--', ...
+        'Color', [0.85 0.1 0.1], 'LineWidth', 1.7);
+   set(gca, 'XTick', 1:n, 'XTickLabel', A.label(1:n));
+   xlabel('Phase');
+   ylabel('RMS phase current, {\itI}_{rms} (A)');
+   title('(a) RMS phase current: this record vs the no-load baseline');
+   legend({A.setLabel, CFG.baseLabel, sprintf('Rated RMS, %.2f A', CFG.ratedAmps)}, ...
+          'Location', 'best', 'Interpreter', 'none', 'FontSize', 8);
+   subplot(1,2,2); hold on; grid on; box on;
+   hb = bar([[A.P(1:n).Ithd].', [B.P(1:n).Ithd].']);
+   % Print the THD value on top of every bar.
+   for b = 1:numel(hb)                   % THD value on top of every bar
+       text(hb(b).XEndPoints, hb(b).YEndPoints, compose('%.1f %%', hb(b).YData), ...
+           'HorizontalAlignment', 'center', 'VerticalAlignment', 'bottom', 'FontSize', 8, 'FontWeight', 'bold');
+   end
+   ylim([0 1.15*max([[A.P(1:n).Ithd] [B.P(1:n).Ithd] CFG.thdModerate])]);
+   try
+       set(hb(1), 'FaceColor', [0.85 0.40 0.10]);
+       set(hb(2), 'FaceColor', CFG.baseLight);
+   catch
+   end
+   plot([0.5 n+0.5], CFG.thdLinear*[1 1],   'k--', 'LineWidth', 1.3);
+   plot([0.5 n+0.5], CFG.thdModerate*[1 1], 'k:',  'LineWidth', 1.3);
+   set(gca, 'XTick', 1:n, 'XTickLabel', A.label(1:n));
+   xlabel('Phase');
+   ylabel('Current THD, THD_{\itI} (%)');
+   title('(b) Current total harmonic distortion: this record vs the no-load baseline');
+   legend({A.setLabel, CFG.baseLabel, sprintf('%g%% (near-linear)', CFG.thdLinear), ...
+           sprintf('%g%% (moderate)', CFG.thdModerate)}, ...
+          'Location', 'best', 'Interpreter', 'none', 'FontSize', 8);
+end
+function drawPolarGrid(ax, Rm, CFG, onlyPhase)
+% Range rings and nominal voltage directions for the phasor diagram.
+   if nargin < 4, onlyPhase = 1:3; end
+   th = linspace(0, 2*pi, 361);
+   % Range rings with their current labels.
+   for r = niceTicks(Rm)
+       plot(ax, r*cos(th), r*sin(th), ":", "Color", [0.75 0.75 0.75], "LineWidth", 0.8, "HandleVisibility", "off");
+       text(ax, r*cosd(97), r*sind(97), sprintf('%.2g A', r), "Color", [0.5 0.5 0.5], "FontSize", CFG.fontSize - 3);
+   end
+   vNames = ["V_A", "V_B", "V_C"]; vAng = [0 -120 120];
+   % Nominal voltage reference directions.
+   for p = onlyPhase
+       plot(ax, [0 Rm*cosd(vAng(p))], [0 Rm*sind(vAng(p))], "-.", "Color", [0.6 0.6 0.6], "LineWidth", 1, "HandleVisibility", "off");
+       text(ax, 1.05*Rm*cosd(vAng(p)), 1.05*Rm*sind(vAng(p)), vNames(p), "Color", [0.45 0.45 0.45], ...
+           "FontWeight", "bold", "HorizontalAlignment", "center");
+   end
+   plot(ax, [-Rm Rm], [0 0], "-", "Color", [0.85 0.85 0.85], "HandleVisibility", "off");
+   plot(ax, [0 0], [-Rm Rm], "-", "Color", [0.85 0.85 0.85], "HandleVisibility", "off");
+end
+function t = niceTicks(R)
+% Round ring radii for the polar grid.
+   step = 10^floor(log10(R/2));
+   m = [1 2 2.5 5 10];
+   step = step * m(find(R ./ (step*m) <= 5, 1));
+   t = step:step:R;
+end
+function MODE = askRunMode(CFG)
+% Startup menu: 1 VFD+transformer, 2 motor+transformer, 3 motor+VFD+
+% transformer, 4 no-load only, 5 fault data. Sets the file filter.
+modes = { ...
+ 'VFD + transformer, compared with the no-load transformer',         '*fault bal*.csv',  'VFD + transformer runs (*fault bal*.csv)',          false; ...
+ 'Motor + transformer, compared with the no-load transformer',       '*no vfd load*.csv','Motor + transformer runs (*no vfd load*.csv)',       false; ...
+ 'Motor + VFD + transformer, compared with the no-load transformer', '*vfd load*.csv',   'Motor + VFD + transformer runs (*vfd load*.csv)',   false; ...
+ 'No-load transformer data only (no motor / VFD baselines needed)',  '*no?load*.csv',    'No-load transformer runs (*no load*.csv)',          false; ...
+ 'Fault data (run the script as usual)',                             '*.csv',            'Fault-data CSV files (*.csv)',                      true};
+nM = size(modes, 1);
+n = CFG.runMode;
+if ~(isscalar(n) && ismember(n, 1:nM))
+   fprintf('\n%s\n  SELECT WHAT TO EVALUATE (up to %d CSV runs on the same plots)\n%s\n', ...
+       repmat('=', 1, 72), CFG.maxFiles, repmat('=', 1, 72));
+   % Print the menu options.
+   for k = 1:nM
+       fprintf('   %d). %s\n', k, modes{k,1});
+   end
+   n = NaN;
+   % Ask until a valid option number is typed.
+   while ~(isscalar(n) && ismember(n, 1:nM))
+       s = input(sprintf('Type a number 1-%d and press Enter: ', nM), 's');
+       n = str2double(strtrim(s));
+       if ~(isscalar(n) && ismember(n, 1:nM)), fprintf('   "%s" is not an option.\n', s); end
+   end
+end
+MODE.id = n;  MODE.name = modes{n,1};  MODE.filter = modes{n,2};
+MODE.filterDesc = modes{n,3};  MODE.isFault = modes{n,4};
+MODE.noLoadOnly = (n == 4);       % option 4: the no-load record also stands in for the baselines
+fprintf('\n>> Mode %d: %s\n\n', MODE.id, MODE.name);
+end
+function [C, A] = prepDLG(T, H, BM, BV, CFGd)
+% Runs the DLG-style analysis of a record with the right baseline and alarm.
+C = CFGd;
+if ~H.vfdSig, C.vfdOutFreq = []; end        % 60 Hz fundamental unless VFD signature
+if H.vfdSig, Bh = BV; else, Bh = BM; end
+[med, mad] = unbRefFrom(Bh, C.baseWindow);   % unbalance alarm from the healthy baseline
+C.unbalRef      = [med mad];
+C.unbalRefLabel = sprintf('healthy baseline "%s"', Bh.label);
+A = analyseTrendFile(T.path, C);
+A.setLabel  = T.label;
+A.exportSub = safeName(T.label);
+end
+function m = ffMetrics(T, REF, BM, k, CFG)
+% Form-factor metrics of phase k vs the pure 60 Hz sine (FF = 1.1107):
+% difference, ratio, average-current gap, per-window statistics, z score.
+FFs = pi/(2*sqrt(2));  ffw = T.IFF(:,k);  ffw = ffw(isfinite(ffw));
+m.FFt = T.m.IFF(k);  m.FFm = BM.m.IFF(k);  m.FF0 = REF.m.IFF(k);
+m.dFF = m.FFt - FFs;  m.pct = 100*m.dFF/FFs;  m.ratio = m.FFt/FFs;
+m.IavgT = T.m.Irms(k)/m.FFt;  m.IavgS = T.m.Irms(k)/FFs;  m.gap = m.IavgT - m.IavgS;  m.gapPct = 100*m.gap/m.IavgS;
+m.mean = mean(ffw);  m.std = std(ffw);  m.min = min(ffw);  m.max = max(ffw);
+m.out = 100*mean(abs(ffw/FFs - 1) > CFG.pdf.ffTol);  m.z = (m.mean - FFs)/max(m.std, eps);
+m.vsM = 100*(m.FFt/m.FFm - 1);  m.vs0 = 100*(m.FFt/m.FF0 - 1);
+m.CF = T.m.ICF(k);  m.dCF = 100*(m.CF/sqrt(2) - 1);
+if m.FFt > FFs, m.shape = 'peakier'; else, m.shape = 'flatter'; end
+end
+function fig = plotFormFactor(T, REF, BM, DX, CFG, ttl, badLine, Ms)
+% Figure 9: form factor of the bad phase(s) - rectified cycle, FF per window
+% and FF bars (the metrics themselves are in the summary).
+P = CFG.phaseNames;
+bad = badPhaseIdx(DX, CFG);  nb = numel(bad);
+FFs = pi/(2*sqrt(2));
+cT = [0.85 0.10 0.10]; cS = [0 0.45 0.85]; cM = [0.45 0.45 0.45];
+fig = figure('Name', sprintf('Fig 20 Form factor of the bad phase vs pure sine - %s', T.label), ...
+   'Color', 'w', 'Position', [20 30 1500 360*nb + 120]);
+tl = tiledlayout(nb, 3, 'TileSpacing', 'compact', 'Padding', 'compact');
+% One row of panels per bad phase.
+for r = 1:nb
+   k = bad(r);  M = Ms(k);
+   tms = 1000*M.t;  Tm = 1000/CFG.fSys;
+   x  = M.it(1:end-1);  xs = M.is(1:end-1);
+   IrmsT = sqrt(mean(x.^2));   IavgT = mean(abs(x));   FFplot = IrmsT/IavgT;
+   IrmsS = sqrt(mean(xs.^2));  IavgS = mean(abs(xs));
+   m = ffMetrics(T, REF, BM, k, CFG);  FFt = m.FFt;  FFm = m.FFm;  FF0 = m.FF0;
+   ax = nexttile(tl); hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on');
+   patch(ax, [0 Tm Tm 0], [IavgT IavgT IavgS IavgS], [0.95 0.55 0], 'FaceAlpha', 0.25, 'EdgeColor', 'none', 'HandleVisibility', 'off');
+   h1 = plot(ax, tms, abs(M.is), '--', 'Color', cS, 'LineWidth', 1.5);
+   h2 = plot(ax, tms, abs(M.it), '-',  'Color', cT, 'LineWidth', 2);
+   h3 = yline(ax, IrmsT, '-',  'Color', [0.2 0.2 0.2], 'LineWidth', 1.4);
+   h4 = yline(ax, IavgT, ':',  'Color', cT, 'LineWidth', 2);
+   h5 = yline(ax, IavgS, ':',  'Color', cS, 'LineWidth', 2);
+   xlim(ax, [0 Tm]);  ylim(ax, [0 1.15*max([abs(M.it); M.IpkS])]);
+   xlabel(ax, 'Time (ms), one 60 Hz cycle');  ylabel(ax, '|i(t)| (A)');
+   title(ax, sprintf('Phase %s (bad): rectified current', P{k}), 'Color', [0.8 0 0]);
+   legend(ax, [h2 h1 h3 h4 h5], {sprintf('|test|, FF %.4f (plotted)', FFplot), sprintf('|pure sine|, FF %.4f', IrmsS/IavgS), ...
+       sprintf('I_{rms} = %.3f A (both)', IrmsT), sprintf('test I_{avg} = %.3f A', IavgT), ...
+       sprintf('sine I_{avg} = %.3f A', IavgS)}, 'Location', 'northoutside', 'FontSize', 7, 'NumColumns', 2);
+   ax = nexttile(tl); hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on');
+   tT = T.t - T.t(1);  tR = REF.t - REF.t(1);
+   patch(ax, [0 tT(end) tT(end) 0], FFs*[1-CFG.pdf.ffTol 1-CFG.pdf.ffTol 1+CFG.pdf.ffTol 1+CFG.pdf.ffTol], ...
+       cS, 'FaceAlpha', 0.12, 'EdgeColor', 'none', 'HandleVisibility', 'off');
+   g1 = plot(ax, tR, REF.IFF(:,k), ':', 'Color', [0 0 0], 'LineWidth', 1);
+   g2 = plot(ax, tT, T.IFF(:,k), '-', 'Color', cT, 'LineWidth', 1.1);
+   g3 = yline(ax, FFs, '--', 'Color', cS, 'LineWidth', 1.8);
+   g4 = yline(ax, FFm, '-.', 'Color', cM, 'LineWidth', 1.4);
+   xlabel(ax, 'Time (s)');  ylabel(ax, 'Form factor (per 50 ms window)');
+   title(ax, sprintf('FF per window: mean %.4f, std %.4f, %.0f %% outside \\pm%.0f %%', m.mean, m.std, m.out, 100*CFG.pdf.ffTol), 'FontSize', 9);
+   legend(ax, [g2 g3 g4 g1], {'test', sprintf('pure sine %.4f', FFs), sprintf('motor + transf. %.4f', FFm), 'no-load'}, ...
+       'Location', 'best', 'FontSize', 7);
+   ax = nexttile(tl); hold(ax, 'on'); grid(ax, 'on'); box(ax, 'on');
+   vals = [FFt, FFplot, FFs, FFm, FF0];
+   nm = {'test (meas.)','test (plotted)','pure sine','motor+transf.','no-load'};
+   bh = bar(ax, 1:5, vals, 'FaceColor', 'flat');
+   bh.CData = [cT; cT*0.6 + 0.4; cS; cM; 0.2 0.2 0.2];
+   % Value label on each form-factor bar.
+   for j = 1:5
+       text(ax, j, vals(j), sprintf('%.4f', vals(j)), 'HorizontalAlignment', 'center', 'VerticalAlignment', 'bottom', 'FontSize', 8, 'FontWeight', 'bold');
+   end
+   yline(ax, FFs, '--', 'Color', cS, 'LineWidth', 1.4, 'HandleVisibility', 'off');
+   xticks(ax, 1:5); xticklabels(ax, nm); xtickangle(ax, 30);
+   ylim(ax, [min([vals 1])*0.9, max(vals)*1.12]);
+   ylabel(ax, 'Form factor');  title(ax, sprintf('\\DeltaFF = %+.4f (%+.2f %%) vs pure sine', m.dFF, m.pct), 'FontSize', 9);
+end
+end
+
